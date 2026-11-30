@@ -69,7 +69,9 @@ it(
       head_commit_sha: string;
     }> = [];
     let revision = 1;
+    let attachmentKey = "attachment";
     let advanceRevisionAfterRead = false;
+    let includeNonContentDraft = false;
     const recordPreviewWorkspace = vi.fn();
     let leaseExpired = false;
     const logger = { error: vi.fn(), log: vi.fn() };
@@ -143,11 +145,14 @@ it(
               files: [
                 { path: "docs/unchanged.md", content: "unchanged", status: "add" },
                 { path: "docs/edited.md", content: `revision ${snapshotRevision}`, status: "add" },
+                ...(includeNonContentDraft
+                  ? [{ path: "base.txt", content: "other draft", status: "modify" }]
+                  : []),
               ],
             };
           },
           listPreviewAttachments: async () => [
-            { repository_path: "static/new/folder/image.png", storage_key: "attachment" },
+            { repository_path: "static/new/folder/image.png", storage_key: attachmentKey },
           ],
           updatePreviewSession: async (id: string, values: object) =>
             Object.assign(sessions.find((item) => item.id === id) ?? {}, values),
@@ -176,11 +181,9 @@ it(
       await expect(stat(path.join(currentWorkspace, ".package-cache/yarn"))).rejects.toMatchObject({
         code: "ENOENT",
       });
-      const paths = ["docs/unchanged.md", "static/new/folder/image.png"].map((file) =>
-        path.join(currentWorkspace, file),
-      );
+      const unchangedArticle = path.join(currentWorkspace, "docs/unchanged.md");
       const oldTime = new Date("2020-01-01T00:00:00Z");
-      for (const file of paths) await utimes(file, oldTime, oldTime);
+      await utimes(unchangedArticle, oldTime, oldTime);
       const stoppingSession = {
         ...session,
         id: "00000000-0000-4000-8000-000000000006",
@@ -189,29 +192,26 @@ it(
         desired_state: "stopped",
       };
       sessions.push(stoppingSession);
-      let releaseReadiness: (() => void) | undefined;
-      const readiness = new Promise<Response>((resolve) => {
-        releaseReadiness = () => resolve(new Response("ready"));
-      });
-      const blockedReadiness = vi.fn(() => readiness);
-      fetchReady.mockImplementationOnce(blockedReadiness);
+      const starts = () =>
+        launches.filter((args) => args[0] === "fixture" && args.includes("start")).length;
+      const beforeEdit = starts();
       revision++;
-      const restartTick = preview.tick();
-      try {
-        await waitForPreview(() => expect(blockedReadiness).toHaveBeenCalledOnce());
-        await waitForPreview(() => expect(stoppingSession.status).toBe("stopped"));
-        await restartTick;
-        expect(session.status).toBe("starting");
-      } finally {
-        releaseReadiness?.();
-        await restartTick;
-      }
+      attachmentKey = "replacement";
+      await writeFile(path.join(root, attachmentKey), "updated image");
+      await preview.tick();
+      expect(session.status).toBe("ready");
+      expect(session).toMatchObject({ revision });
+      expect(starts()).toBe(beforeEdit);
+      expect(stoppingSession.status).toBe("stopped");
+      expect(
+        await readFile(path.join(currentWorkspace, "static/new/folder/image.png"), "utf8"),
+      ).toBe("updated image");
       sessions.pop();
       await waitForPreview(() => expect(session.status).toBe("ready"));
       expect(await readFile(path.join(currentWorkspace, "docs/edited.md"), "utf8")).toBe(
         "revision 2",
       );
-      for (const file of paths) expect((await stat(file)).mtimeMs).toBe(oldTime.getTime());
+      expect((await stat(unchangedArticle)).mtimeMs).toBe(oldTime.getTime());
 
       const installations = () =>
         launches.filter((args) => args[0] === "fixture" && args.includes("install")).length;
@@ -288,8 +288,6 @@ it(
         log: "",
       };
       sessions.push(queued);
-      const starts = () =>
-        launches.filter((args) => args[0] === "fixture" && args.includes("start")).length;
       const beforeQueue = starts();
       await preview.tick();
       expect(queued.status).toBe("queued");
@@ -366,6 +364,30 @@ it(
         "revision 3",
       );
       expect(installations()).toBe(beforeReopen);
+      // Non-content edits still prepare a private worktree without blocking other sessions.
+      const active = sessions.at(-1);
+      if (!active) throw new Error("The prepared preview session is missing");
+      const stoppingOther = { ...stoppingSession, status: "ready" };
+      sessions.push(stoppingOther);
+      let releaseReadiness: (() => void) | undefined;
+      const readiness = new Promise<Response>((resolve) => {
+        releaseReadiness = () => resolve(new Response("ready"));
+      });
+      const blockedReadiness = vi.fn(() => readiness);
+      fetchReady.mockImplementationOnce(blockedReadiness);
+      includeNonContentDraft = true;
+      revision++;
+      const restartTick = preview.tick();
+      try {
+        await waitForPreview(() => expect(blockedReadiness).toHaveBeenCalledOnce());
+        await waitForPreview(() => expect(stoppingOther.status).toBe("stopped"));
+        await restartTick;
+        expect(active.status).toBe("starting");
+      } finally {
+        releaseReadiness?.();
+        await restartTick;
+      }
+      await waitForPreview(() => expect(active).toMatchObject({ status: "ready", revision }));
     } finally {
       await preview?.stopAll();
       vi.unstubAllGlobals();

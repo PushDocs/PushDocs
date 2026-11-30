@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { writeRuntimeOverlay } from "../../apps/preview/src/private-filesystem";
 import { runtimeMemoryMb, stopRuntimeProcesses } from "../../apps/preview/src/resources";
 import {
   createPreviewService,
@@ -87,6 +88,21 @@ try {
       timeoutMs: 10_000,
     }),
   );
+
+  const runtime = { uid, gid: uid };
+  async function* articleUpdate() {
+    yield { filename: "page.md", content: Buffer.from("runtime update") };
+  }
+  await writeRuntimeOverlay(one.workspace, runtime, articleUpdate());
+  assert.equal(await readFile(path.join(one.workspace, "page.md"), "utf8"), "runtime update");
+  const linked = path.join(one.workspace, "linked");
+  await symlink(source, linked, "dir");
+  async function* outsideUpdate() {
+    yield { filename: "linked/page.md", content: Buffer.from("outside update") };
+  }
+  await assert.rejects(writeRuntimeOverlay(one.workspace, runtime, outsideUpdate()));
+  assert.equal(await readFile(path.join(source, "page.md"), "utf8"), "page");
+  await rm(linked);
 
   await writeFile(path.join(one.workspace, ".git"), `gitdir: ${path.join(source, ".git")}\n`);
   await writeFile(path.join(one.workspace, "page.md"), "runtime draft");

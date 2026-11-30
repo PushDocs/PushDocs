@@ -2656,6 +2656,8 @@ export class PushDocsRepository extends SecurityRepository {
       .where("id", "=", sessionId);
     if (values.status && values.status !== "stopped")
       query = query.where("desired_state", "=", "running");
+    if (values.revision !== undefined && !values.status)
+      query = query.where("status", "=", "ready").where("desired_state", "=", "running");
     await query.execute();
   }
 

@@ -4758,6 +4758,7 @@ describe("preview inventory", () => {
       ready_at: expect.any(Date),
       startup_ms: 123_000,
     });
+    await repository.updatePreviewSession(session.id, { revision: 1 });
     await repository.stopPreview(fixture.projectId, "feature");
     for (const status of ["starting", "ready", "failed", "queued"] as const) {
       await repository.updatePreviewSession(session.id, { status });
@@ -4765,12 +4766,14 @@ describe("preview inventory", () => {
         "ready",
       );
     }
+    await repository.updatePreviewSession(session.id, { revision: 2 });
     await repository.updatePreviewSession(session.id, { status: "stopped" });
     expect(
       await repository.completePreviewStartup(session.id, { ...completed, startupMs: 999 }),
     ).toBe(false);
     expect(await repository.getPreviewSession(fixture.projectId, "feature")).toMatchObject({
       status: "stopped",
+      revision: 1,
     });
     expect((await repository.listPreviewInventory(fixture.projectId))[0]?.startup_ms).toBe(123_000);
     await repository.acquirePreview(input);

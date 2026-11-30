@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { parseProjectConfig, safePath } from "@pushdocs/content";
+import { isMediaFile, parseProjectConfig, safePath } from "@pushdocs/content";
+import { isVisualMediaFile } from "@pushdocs/content/media";
 import { decryptSecret, type PushDocsRepository } from "@pushdocs/db";
 import { prepareVpnAccess } from "@pushdocs/vpn";
 import { prepareDocusaurusPreview } from "./docusaurus";
@@ -11,6 +12,7 @@ import {
   defaultPreviewCacheMaxMb,
   privateTreeCleanupIdentity,
   privateTreeOperation,
+  writeRuntimeOverlay,
 } from "./private-filesystem";
 import {
   nodeHeapLimitMb,
@@ -45,8 +47,10 @@ type PreviewRepository = Pick<
 
 type PreviewSession = Awaited<ReturnType<PreviewRepository["listPreviewSessions"]>>[number];
 
+type OverlayEntry = { content: string } | { storageKey: string } | null;
+
 type RunningPreview = {
-  appliedPaths: Set<string>;
+  overlay: Map<string, OverlayEntry>;
   child: ChildProcess;
   headSha: string;
   revision: number;
@@ -530,10 +534,9 @@ export function createPreviewService(options: PreviewServiceOptions) {
   }
 
   async function previewState(session: PreviewSession) {
-    const [working, attachments] = await Promise.all([
-      repository.listChangedWorkingFiles(session.project_id, session.branch),
-      repository.listPreviewAttachments(session.project_id, session.branch),
-    ]);
+    // Read the revision first so it cannot acknowledge an attachment missing from this update.
+    const working = await repository.listChangedWorkingFiles(session.project_id, session.branch);
+    const attachments = await repository.listPreviewAttachments(session.project_id, session.branch);
     return { attachments, working };
   }
 
@@ -542,70 +545,115 @@ export function createPreviewService(options: PreviewServiceOptions) {
     await workspaces.restore(workspace, relativePath);
   }
 
+  type PreviewState = Awaited<ReturnType<typeof previewState>>;
+
+  function overlayEntries(root: string, { working, attachments }: PreviewState) {
+    const prefix = root === "." ? "" : `${safePath(root)}/`;
+    const entries = new Map<string, OverlayEntry>();
+    for (const file of working.files)
+      entries.set(
+        `${prefix}${safePath(file.path)}`,
+        file.status === "delete"
+          ? null
+          : {
+              content: file.content,
+            },
+      );
+    for (const file of attachments)
+      entries.set(`${prefix}${safePath(file.repository_path)}`, { storageKey: file.storage_key });
+    return entries;
+  }
+
+  async function overlayContent(entry: NonNullable<OverlayEntry>): Promise<Buffer> {
+    if ("content" in entry) return Buffer.from(entry.content);
+    const source = path.resolve(attachmentsRoot, entry.storageKey);
+    if (!source.startsWith(`${attachmentsRoot}${path.sep}`))
+      throw new Error("Путь вложения выходит за хранилище");
+    return readFile(source);
+  }
+
   async function applyOverlay(
     session: PreviewSession,
-    active: Pick<RunningPreview, "appliedPaths" | "workspace">,
+    active: { appliedPaths: Set<string>; workspace: string },
+    rootPath: string,
   ) {
-    const target = await repository.getProjectSyncTarget(session.project_id);
-    if (!target) throw new Error("Подключение проекта недоступно");
-    const { attachments, working } = await previewState(session);
-    const rootPath = target.root_path === "." ? "." : safePath(target.root_path);
-    const prefix = rootPath === "." ? "" : `${rootPath}/`;
-    const ref = branchRef(session, working.branch.head_commit_sha);
+    const state = await previewState(session);
+    const headSha = state.working.branch.head_commit_sha;
+    const revision = state.working.changeSet?.revision ?? 0;
+    const ref = branchRef(session, headSha);
     const cache = await workspaces.readCache(ref);
-    if (cache?.headSha !== working.branch.head_commit_sha)
+    if (cache?.headSha !== headSha)
       throw new Error("Ветка обновилась во время подготовки предпросмотра. Повторите запуск.");
-    const changedPaths: string[] = [];
-    const nextPaths = new Set([
-      ...working.files.map((file) => `${prefix}${safePath(file.path)}`),
-      ...attachments.map((file) => `${prefix}${safePath(file.repository_path)}`),
-    ]);
+    const entries = overlayEntries(rootPath, state);
     // Persist the touched paths before writing so interrupted overlays can be restored safely.
     await workspaces.saveCache(ref, {
       ...cache,
-      appliedPaths: [...new Set([...active.appliedPaths, ...nextPaths])],
+      appliedPaths: [...new Set([...active.appliedPaths, ...entries.keys()])],
     });
-    for (const file of working.files) {
-      const relativePath = `${prefix}${safePath(file.path)}`;
-      nextPaths.add(relativePath);
+    for (const [relativePath, entry] of entries) {
       const destination = await assertNoSymlink(active.workspace, relativePath);
-      if (file.status === "delete") {
-        await rm(destination, { force: true, recursive: true });
-        changedPaths.push(relativePath);
-      } else {
-        if (await writePreviewFile(destination, file.content)) {
-          changedPaths.push(relativePath);
-        }
-      }
-    }
-    for (const attachment of attachments) {
-      const relativePath = `${prefix}${safePath(attachment.repository_path)}`;
-      nextPaths.add(relativePath);
-      const destination = await assertNoSymlink(active.workspace, relativePath);
-      const source = path.resolve(attachmentsRoot, attachment.storage_key);
-      if (!source.startsWith(`${attachmentsRoot}${path.sep}`))
-        throw new Error("Путь вложения выходит за хранилище");
-      if (await writePreviewFile(destination, await readFile(source))) {
-        changedPaths.push(relativePath);
-      }
+      if (entry === null) await rm(destination, { force: true, recursive: true });
+      else await writePreviewFile(destination, await overlayContent(entry));
     }
     for (const previous of active.appliedPaths)
-      if (!nextPaths.has(previous)) {
-        await restorePath(active.workspace, previous);
-        changedPaths.push(previous);
-      }
-    active.appliedPaths = nextPaths;
-    await workspaces.saveCache(ref, {
-      ...cache,
-      appliedPaths: [...nextPaths],
-      revision: working.changeSet?.revision ?? 0,
+      if (!entries.has(previous)) await restorePath(active.workspace, previous);
+    active.appliedPaths = new Set(entries.keys());
+    await workspaces.saveCache(ref, { ...cache, appliedPaths: [...entries.keys()], revision });
+    return { headSha, revision, entries };
+  }
+
+  async function refreshRunningOverlay(
+    session: PreviewSession,
+    active: RunningPreview,
+    state: PreviewState,
+    revision: number,
+  ): Promise<boolean> {
+    const target = await repository.getProjectSyncTarget(session.project_id);
+    if (!target || path.resolve(active.workspace, target.root_path) !== active.cwd) return false;
+    const entries = overlayEntries(target.root_path, state);
+    const changed = [...entries].filter(([filename, entry]) => {
+      const previous = active.overlay.get(filename);
+      if (!entry || !previous) return entry !== previous;
+      if ("content" in entry) return !("content" in previous) || previous.content !== entry.content;
+      return !("storageKey" in previous) || previous.storageKey !== entry.storageKey;
     });
-    return {
-      headSha: working.branch.head_commit_sha,
-      revision: working.changeSet?.revision ?? 0,
-      rootPath: target.root_path,
-      changedPaths,
-    };
+    // Config and dependency changes, and paths that need a Git restore, use private preparation.
+    if (
+      [...active.overlay.keys()].some((filename) => !entries.has(filename)) ||
+      changed.some(
+        ([filename, entry]) =>
+          !(
+            /\.mdx?$/i.test(filename) ||
+            isVisualMediaFile(filename) ||
+            (entry && "storageKey" in entry && isMediaFile(filename))
+          ) || filename.split("/").some((part) => part.startsWith(".") || part === "node_modules"),
+      )
+    )
+      return false;
+    const ref = branchRef(session, active.headSha);
+    const cache = await workspaces.readCache(ref);
+    if (!cache?.exposed || cache.headSha !== active.headSha) return false;
+    const appliedPaths = [...entries.keys()];
+    await workspaces.saveCache(ref, { ...cache, appliedPaths });
+    async function* updates() {
+      for (const [filename, entry] of changed)
+        yield { filename, content: entry === null ? null : await overlayContent(entry) };
+    }
+    try {
+      if (changed.length) await writeRuntimeOverlay(active.workspace, active, updates());
+    } catch (error) {
+      logger.error(
+        `Не удалось обновить файлы работающего предпросмотра ${session.id}: ${String(error)}`,
+      );
+      return false;
+    }
+    if (!active.stopping) {
+      await workspaces.saveCache(ref, { ...cache, appliedPaths, revision });
+      await repository.updatePreviewSession(session.id, { revision });
+      active.overlay = entries;
+      active.revision = revision;
+    }
+    return true;
   }
 
   async function waitUntilReady(
@@ -703,7 +751,7 @@ export function createPreviewService(options: PreviewServiceOptions) {
         log: "Подготавливаем черновики и вложения…",
       });
       const draft = { appliedPaths: new Set(cached.appliedPaths), workspace };
-      const state = await applyOverlay(session, draft);
+      const state = await applyOverlay(session, draft, target.root_path);
       const stagingWorkspace = workspace;
       const settings = await launchSettings(workspace, target.root_path);
       const { preview, installHash, launchHash } = settings;
@@ -743,7 +791,6 @@ export function createPreviewService(options: PreviewServiceOptions) {
           : argument,
       );
       generatedConfig = stagingStartCommand !== preview.start ? startCommand.at(-1) : undefined;
-      draft.workspace = workspace;
       controller.signal.throwIfAborted();
       await workspaces.grantReadAccess(ref, runtime.uid);
       if (
@@ -799,7 +846,8 @@ export function createPreviewService(options: PreviewServiceOptions) {
         uid: runtime.uid,
       });
       const active: RunningPreview = {
-        ...draft,
+        workspace,
+        overlay: state.entries,
         cwd,
         child,
         headSha: state.headSha,
@@ -1150,8 +1198,7 @@ export function createPreviewService(options: PreviewServiceOptions) {
           continue;
         }
         if (revision !== active.revision) {
-          // Root must never apply overlays in a tree concurrently writable by a site.
-          // Restart through the same quiesced preparation path used by first launch.
+          if (await refreshRunningOverlay(session, active, state, revision)) continue;
           await stopProcess(session.id, active);
           await repository.updatePreviewSession(session.id, {
             status: "queued",
@@ -1222,9 +1269,12 @@ export function createPreviewService(options: PreviewServiceOptions) {
           try {
             const prepared = await workspaces.ensure(ref, controller.signal, session?.id);
             controller.signal.throwIfAborted();
+            const target = await repository.getProjectSyncTarget(ref.projectId);
+            if (!target) throw new Error("Подключение проекта недоступно");
             await applyOverlay(
               { project_id: ref.projectId, branch: ref.branch } as PreviewSession,
               { workspace: prepared.workspace, appliedPaths: new Set(prepared.cache.appliedPaths) },
+              target.root_path,
             );
             await workspaces.publish(ref);
             await repository.recordPreviewWorkspace?.(ref.projectId, ref.branch, {

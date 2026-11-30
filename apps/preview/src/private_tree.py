@@ -10,6 +10,7 @@ import json
 import os
 import stat
 import sys
+import uuid
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 REGULAR = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -249,8 +250,80 @@ def prepare_cleanup(directory, uid, gid, state, depth=0):
             os.close(child)
 
 
+def apply_overlay(workspace, stream):
+    root = open_directory(workspace)
+    try:
+        while header := stream.readline():
+            request = json.loads(header)
+            *parents, name = request["filename"].split("/")
+            if any(part in {"", ".", ".."} or part.startswith(".") for part in [*parents, name]):
+                raise RuntimeError("Invalid runtime overlay path")
+            size = request["size"]
+            content = None if size is None else stream.read(size)
+            if content is not None and len(content) != size:
+                raise RuntimeError("Incomplete runtime overlay")
+
+            directory = os.dup(root)
+            try:
+                for part in parents:
+                    try:
+                        child = open_directory(part, directory)
+                    except FileNotFoundError:
+                        if content is None:
+                            break
+                        try:
+                            os.mkdir(part, 0o755, dir_fd=directory)
+                        except FileExistsError:
+                            pass
+                        child = open_directory(part, directory)
+                    os.close(directory)
+                    directory = child
+                else:
+                    write_overlay_entry(directory, name, content)
+            finally:
+                os.close(directory)
+    finally:
+        os.close(root)
+
+
+def write_overlay_entry(directory, name, content):
+    try:
+        fd = os.open(name, REGULAR, dir_fd=directory)
+    except FileNotFoundError:
+        if content is None:
+            return
+    else:
+        with os.fdopen(fd, "rb") as existing:
+            info = os.fstat(existing.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise RuntimeError("Runtime overlay requires a regular, unshared file")
+            if content is None:
+                os.unlink(name, dir_fd=directory)
+                return
+            if info.st_size == len(content) and existing.read(len(content) + 1) == content:
+                return
+
+    temporary = f".pushdocs-{uuid.uuid4()}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(content)
+        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+
+
 def main():
     operation, source = sys.argv[1:3]
+    if operation == "apply-overlay":
+        if os.geteuid() == 0:
+            raise RuntimeError("Runtime filesystem operations must not run as root")
+        apply_overlay(source, sys.stdin.buffer)
+        return
     if operation == "prepare-cleanup":
         directory = open_directory(source)
         try:
