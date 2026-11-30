@@ -1528,6 +1528,46 @@ it("restores confirmed readiness without depending on the status service again",
   expect(mocks.push).toHaveBeenCalledWith("/projects/project/documents?branch=docs%2Fnew");
   expect(mocks.branchStatus).not.toHaveBeenCalled();
 });
+
+it.each([BranchCreationOperationKind.Create, BranchCreationOperationKind.Import])(
+  "allows another branch after reopening a ready %s operation",
+  async (kind) => {
+    state.ownerId = "actor";
+    const scope = { ownerId: "actor", projectId: "project", sourceBranch: "main" };
+    branchCreationSessions.remember(scope, {
+      jobId: "saved-job",
+      name: "docs/new",
+      sourceBranch: "main",
+      kind,
+      ready: true,
+    });
+    branchCreationSessions.clear();
+    mount();
+    await act(async () => {});
+    await click("Закрыть");
+    await click("Новая ветка");
+    expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", true);
+    expect(screen.getByRole("button", { name: "Перейти в ветку" })).toBeTruthy();
+    await click("Создать другую ветку");
+    expect(branchCreationSessions.read(scope)).toBeUndefined();
+    expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", false);
+    expect(screen.getByLabelText("Имя ветки")).toHaveProperty("value", "docs/");
+    expect(screen.getByRole("button", { name: "Создать и перейти" })).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("Ветка docs/new остаётся в Git");
+    await click("Закрыть");
+    await click("Новая ветка");
+    expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", false);
+    fireEvent.change(screen.getByLabelText("Имя ветки"), {
+      target: { value: "docs/another" },
+    });
+    await click("Создать и перейти");
+    expect(
+      requests.filter((request) => request.action === "branch").map((request) => request.name),
+    ).toEqual(["docs/another"]);
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
+
 it("traps dialog focus and closes with Escape", async () => {
   mount();
   await click("Новый файл");

@@ -44,6 +44,7 @@ beforeEach(() => {
   mocks.branches.mockResolvedValue([
     { name: "docs/task", sha: "live-head" },
     { name: "stable", sha: "base-head" },
+    { name: "release", sha: "release-head" },
   ]);
 });
 
@@ -63,24 +64,57 @@ it("reads the live SHA for readers without returning credentials or caching it",
   expect(mocks.ancestor).toHaveBeenCalledWith("42", "base-head", "live-head");
 });
 
+function conflictedReview(strategy = BranchUpdateStrategy.Merge) {
+  return {
+    id: "review",
+    external_id: "42",
+    head_sha: "live-head",
+    source_branch: "docs/task",
+    target_branch: "release",
+    details: {
+      headSha: "live-head",
+      source: { isFork: false },
+      readiness: { state: "blocked", reason: "conflict" },
+      branchUpdatePolicy: resolvedBranchUpdatePolicy({ strategy, targetSha: "release-head" }),
+    },
+  };
+}
+
 it.each([BranchUpdateStrategy.Merge, BranchUpdateStrategy.Rebase])(
-  "exposes direct resolution for an unpaused %s conflict only when its strategy permits it",
+  "offers an unpaused %s conflict against the MR target, preparing rebase only when needed",
   async (strategy) => {
-    mocks.review.mockResolvedValue({
-      id: "review",
-      external_id: "42",
-      source_branch: "docs/task",
-      target_branch: "release",
-      details: {
-        source: { isFork: false },
-        readiness: { state: "blocked", reason: "conflict" },
-        branchUpdatePolicy: resolvedBranchUpdatePolicy({ strategy }),
-      },
-    });
-    expect(await (await request()).json()).toMatchObject({
-      conflictReference: strategy === BranchUpdateStrategy.Merge ? "review" : null,
+    mocks.review.mockResolvedValue(conflictedReview(strategy));
+    const data = await (await request()).json();
+    expect(data).toMatchObject({
+      conflictReference: "review",
       updateInProgress: false,
     });
+    expect(data.conflictUpdate).toEqual(
+      strategy === BranchUpdateStrategy.Rebase
+        ? { reviewId: "review", expectedHeadSha: "live-head", expectedStrategy: strategy }
+        : undefined,
+    );
+  },
+);
+
+it.each(["source-changed", "target-changed", "source-deleted", "target-deleted"])(
+  "does not offer a saved MR conflict when its live branches are %s",
+  async (change) => {
+    mocks.review.mockResolvedValue(conflictedReview(BranchUpdateStrategy.Rebase));
+    mocks.branches.mockResolvedValue(
+      [
+        { name: "docs/task", sha: change === "source-changed" ? "new-head" : "live-head" },
+        { name: "stable", sha: "base-head" },
+        { name: "release", sha: change === "target-changed" ? "new-target" : "release-head" },
+      ].filter(
+        (branch) =>
+          !(change === "source-deleted" && branch.name === "docs/task") &&
+          !(change === "target-deleted" && branch.name === "release"),
+      ),
+    );
+    const data = await (await request()).json();
+    expect(data).toMatchObject({ conflictReference: null, updateInProgress: false });
+    expect(data.conflictUpdate).toBeUndefined();
   },
 );
 

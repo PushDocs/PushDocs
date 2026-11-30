@@ -2079,7 +2079,7 @@ export class PushDocsRepository extends SecurityRepository {
     await new McpRepository(this.database).requireGrant(grantId, userId, projectId, scope);
   }
 
-  /** Refresh one live review without closing unrelated reviews or clearing their checks. */
+  /** Refresh one live review, invalidating its checks when the head SHA changes. */
   async upsertOpenReview(input: {
     projectId: string;
     externalId: string;
@@ -2093,7 +2093,6 @@ export class PushDocsRepository extends SecurityRepository {
     const values = {
       project_id: input.projectId,
       external_id: input.externalId,
-      head_sha: input.headSha,
       source_branch: input.sourceBranch,
       source_branch_is_local: input.details.source ? !input.details.source.isFork : null,
       target_branch: input.targetBranch,
@@ -2103,12 +2102,29 @@ export class PushDocsRepository extends SecurityRepository {
       state: "open" as const,
       updated_at: new Date(),
     };
-    return this.database
-      .insertInto("change_requests")
-      .values(values)
-      .onConflict((conflict) => conflict.columns(["project_id", "external_id"]).doUpdateSet(values))
-      .returning("id")
-      .executeTakeFirstOrThrow();
+    return this.transaction(async (transaction) => {
+      // Keep the stored SHA during the upsert so its row lock protects the comparison below.
+      const stored = await transaction
+        .insertInto("change_requests")
+        .values({ ...values, head_sha: input.headSha })
+        .onConflict((conflict) =>
+          conflict.columns(["project_id", "external_id"]).doUpdateSet(values),
+        )
+        .returning(["id", "head_sha"])
+        .executeTakeFirstOrThrow();
+      if (stored.head_sha !== input.headSha) {
+        await transaction
+          .deleteFrom("check_runs")
+          .where("change_request_id", "=", stored.id)
+          .execute();
+        await transaction
+          .updateTable("change_requests")
+          .set({ head_sha: input.headSha })
+          .where("id", "=", stored.id)
+          .execute();
+      }
+      return { id: stored.id };
+    });
   }
 
   async getMcpConflictInspection(projectId: string, inspectionId: string) {

@@ -389,7 +389,8 @@ it("rejects tampering and snapshots issued for another user, project, branch or 
     headSha: "head",
     content: "prior",
   });
-  expect((await restore(`x${token.slice(1)}`)).status).toBe(400);
+  const tamperedToken = `${token[0] === "x" ? "y" : "x"}${token.slice(1)}`;
+  expect((await restore(tamperedToken)).status).toBe(400);
   expect((await restore(token, { lineIds: [0] })).status).toBe(400);
   expect(mocks.stage).not.toHaveBeenCalled();
 });

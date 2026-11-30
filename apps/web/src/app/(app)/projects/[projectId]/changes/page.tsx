@@ -162,7 +162,7 @@ export default async function ChangesPage({
         conflictSnapshot?: BranchConflictSnapshot;
       }
     | undefined;
-  const branchReview =
+  const review =
     openReview ??
     findBranchReview(
       (await store.listChangeRequests(projectId)).filter(
@@ -170,13 +170,13 @@ export default async function ChangesPage({
       ),
       branch,
     );
-  const review = activePayload?.reviewId
-    ? branchReview?.id === activePayload.reviewId
-      ? branchReview
+  const updateReview = activePayload?.reviewId
+    ? review?.id === activePayload.reviewId
+      ? review
       : (await store.listChangeRequests(projectId)).find(
           (item) => item.id === activePayload.reviewId,
         )
-    : branchReview;
+    : review;
   const pausedConflict =
     activeUpdate?.status === branchUpdateWaitingStatus
       ? (activePayload?.conflictSnapshot?.rebase ?? activePayload?.conflictSnapshot?.merge)
@@ -319,13 +319,17 @@ export default async function ChangesPage({
           operationId={activeUpdate.id}
           conflictId={pausedConflict.conflictId}
           strategy={activePayload.strategy}
-          canResolve={review?.state === "open" && review.details?.source?.isFork === false}
+          canResolve={
+            updateReview?.state === "open" && updateReview.details?.source?.isFork === false
+          }
           canWrite={project.role !== "reader"}
         />
-      ) : review && branchNeedsUpdate && (activeUpdate || !branchHasConflicts || rebaseRequired) ? (
+      ) : updateReview &&
+        branchNeedsUpdate &&
+        (activeUpdate || !branchHasConflicts || rebaseRequired) ? (
         <ReviewBranchUpdate
           waitingForResolution={activeUpdate?.status === branchUpdateWaitingStatus}
-          review={review}
+          review={updateReview}
           provider={project.provider}
           projectId={projectId}
           ownerId={user.id}

@@ -2620,9 +2620,8 @@ export function Workbench({
                   </div>
                 ) : null}
                 {dialog === "branch" &&
-                branchImportName &&
+                (branchImportName || branchReady) &&
                 !branchStatusFailure &&
-                !branchReady &&
                 !busy ? (
                   <button
                     className="pd-button pd-button--secondary"
@@ -2631,12 +2630,15 @@ export function Workbench({
                       if (branchOperation)
                         branchCreationSessions.forget(branchScope, branchOperation.jobId);
                       setBranchOperation(undefined);
+                      setBranchReady(false);
                       setBranchImportName(null);
                       setBranchName(defaultBranchCreationName);
                       setBranchError("");
                       setBranchStage(null);
                       setBranchCounts(null);
-                      setNotice(`Ветка ${branchImportName} остаётся в Git. Можно создать другую.`);
+                      setNotice(
+                        `Ветка ${branchOperation?.name ?? branchImportName} остаётся в Git. Можно создать другую.`,
+                      );
                     }}
                   >
                     {branchCreationRecoveryLabels.another}

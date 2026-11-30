@@ -83,6 +83,7 @@ export function useBranchFreshness({
     defaultBranch: data?.defaultBranch ?? defaultBranch,
     checking: current?.checking ?? false,
     conflictReference: data?.conflictReference ?? null,
+    conflictUpdate: data?.conflictUpdate,
     updateInProgress: data?.updateInProgress ?? false,
     refresh,
   };

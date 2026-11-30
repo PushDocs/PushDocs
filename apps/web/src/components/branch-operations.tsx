@@ -2,7 +2,7 @@
 
 import { ArrowRight, Check, CircleAlert, Download, GitMerge, LoaderCircle, X } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { projectChangesHref } from "@/lib/project-paths";
 import { GitCurrentStatus, GitFreshnessCheck, GitRemoteMissingStatus } from "./git-freshness";
 import {
@@ -42,6 +42,8 @@ export function BranchOperations({
 }) {
   const router = useRouter();
   const [needsResolution, setNeedsResolution] = useState(false);
+  const scope = JSON.stringify([projectId, branch]);
+  const resolveAfterUpdate = useRef<{ scope: string; href: string } | null>(null);
   const freshness = useBranchFreshness({
     projectId,
     branch,
@@ -49,6 +51,9 @@ export function BranchOperations({
     remoteHeadSha,
     defaultBranch,
   });
+  const resolutionHref = freshness.conflictReference
+    ? projectChangesHref(projectId, { branch, resolve: freshness.conflictReference })
+    : null;
   const { busy, task, message, error, start, dismiss } = useGitOperation({
     projectId,
     branch,
@@ -59,15 +64,20 @@ export function BranchOperations({
     },
     onBusyChange,
     onNeedsResolution: async () => {
+      const resolution = resolveAfterUpdate.current;
+      resolveAfterUpdate.current = null;
       setNeedsResolution(true);
+      if (resolution?.scope === scope) router.push(resolution.href);
       await onComplete();
       await freshness.refresh();
       router.refresh();
     },
     successMessage: (kind) =>
-      kind === GitOperationKind.Merge
-        ? `Ветка ${branch} обновлена из ${defaultBranch}`
-        : `Ветка ${branch} обновлена из Git`,
+      kind === GitOperationKind.UpdateBranch
+        ? branchUpdateLabels.success
+        : kind === GitOperationKind.Merge
+          ? `Ветка ${branch} обновлена из ${defaultBranch}`
+          : `Ветка ${branch} обновлена из Git`,
   });
   const sourceBranch = defaultBranch ?? freshness.defaultBranch;
   const includesDefault =
@@ -76,11 +86,14 @@ export function BranchOperations({
     !freshness.remoteMissing && (freshness.filesCurrent === null || includesDefault === null);
   const showBranchUpdate =
     includesDefault === false || (busy && task?.kind === GitOperationKind.Merge);
-  const needsAttention = Boolean(freshness.conflictReference || freshness.updateInProgress);
+  const needsAttention = Boolean(
+    freshness.updateInProgress || (!freshness.remoteMissing && freshness.conflictReference),
+  );
   function startOperation(merge: boolean) {
-    if (busy || disabled || needsAttention) return;
+    if (busy || disabled || freshness.updateInProgress || (merge && needsAttention)) return;
     if (merge ? includesDefault !== false : freshness.filesCurrent !== false) return;
     setNeedsResolution(false);
+    resolveAfterUpdate.current = null;
     return start(
       { projectId, branch, ...(merge ? { mergeDefault: true } : {}) },
       merge ? GitOperationKind.Merge : GitOperationKind.Pull,
@@ -90,18 +103,18 @@ export function BranchOperations({
 
   return (
     <div className="wb-branch-operations">
-      {!busy && !needsAttention && freshness.remoteMissing ? <GitRemoteMissingStatus /> : null}
+      {!busy && freshness.remoteMissing ? <GitRemoteMissingStatus /> : null}
       {!busy && !needsAttention && freshness.filesCurrent === true && includesDefault === true ? (
         <GitCurrentStatus branchCurrent={!!sourceBranch} />
       ) : null}
-      {!busy && !needsAttention && unknown ? (
+      {!busy && !freshness.updateInProgress && unknown ? (
         <GitFreshnessCheck
           checking={freshness.checking}
           disabled={disabled}
           onCheck={freshness.refresh}
         />
       ) : null}
-      {busy || (!needsAttention && freshness.filesCurrent === false) ? (
+      {busy || (!freshness.updateInProgress && freshness.filesCurrent === false) ? (
         <button
           type="button"
           className="pd-button pd-button--secondary"
@@ -127,6 +140,16 @@ export function BranchOperations({
           className="pd-button pd-button--secondary"
           disabled={disabled || (!!freshness.conflictReference && !hasPendingChanges && !canMerge)}
           onClick={async () => {
+            if (!hasPendingChanges && freshness.conflictUpdate && resolutionHref) {
+              resolveAfterUpdate.current = { scope, href: resolutionHref };
+              setNeedsResolution(false);
+              await start(
+                { projectId, branch, updateReview: freshness.conflictUpdate },
+                GitOperationKind.UpdateBranch,
+                beforeStart,
+              );
+              return;
+            }
             if (await beforeStart())
               router.push(
                 projectChangesHref(projectId, {

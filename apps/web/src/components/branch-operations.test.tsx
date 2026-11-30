@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { BranchUpdateStrategy } from "@pushdocs/contracts";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -120,6 +121,85 @@ it("opens pending changes before conflicts and retains a running operation inste
   expect(screen.getByRole("button", { name: "Открыть изменения" })).toBeTruthy();
   expect(mocks.start).not.toHaveBeenCalled();
 });
+
+it("keeps file import available before a saved MR conflict without starting a branch update", async () => {
+  mocks.freshness.mockReturnValue({
+    filesCurrent: false,
+    includesDefaultBranch: false,
+    conflictReference: "review",
+    updateInProgress: false,
+    refresh: mocks.check,
+  });
+  mocks.start.mockResolvedValue("import-job");
+  mocks.status.mockResolvedValue({ status: "done" });
+  mount();
+  const importAction = screen.getByRole("button", { name: "Обновить файлы" });
+  const resolveAction = screen.getByRole("button", { name: "Исправить конфликты" });
+  expect(
+    importAction.compareDocumentPosition(resolveAction) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  fireEvent.click(importAction);
+  await act(async () => {});
+  expect(mocks.start).toHaveBeenCalledExactlyOnceWith({
+    projectId: "project",
+    branch: "docs/task",
+  });
+  expect(mocks.push).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+  "shows a deleted branch ahead of conflict recovery (active update: %s)",
+  (updateInProgress) => {
+    mocks.freshness.mockReturnValue({
+      remoteMissing: true,
+      filesCurrent: null,
+      includesDefaultBranch: null,
+      conflictReference: "review",
+      updateInProgress,
+    });
+    mount();
+    expect(screen.getByRole("status").textContent).toBe("Ветка удалена из Git");
+    expect(Boolean(screen.queryByRole("button", { name: "Исправить конфликты" }))).toBe(
+      updateInProgress,
+    );
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["needs_resolution", "done"])(
+  "starts rebase from Documents' resolve action and opens the editor only for %s",
+  async (status) => {
+    const conflictUpdate = {
+      reviewId: "review",
+      expectedHeadSha: "live-head",
+      expectedStrategy: BranchUpdateStrategy.Rebase,
+    };
+    mocks.freshness.mockReturnValue({
+      filesCurrent: true,
+      includesDefaultBranch: false,
+      conflictReference: "review",
+      conflictUpdate,
+      refresh: mocks.check,
+    });
+    mocks.start.mockResolvedValue("rebase-job");
+    mocks.status.mockResolvedValue({ status });
+    const { props } = mount();
+    fireEvent.click(screen.getByRole("button", { name: "Исправить конфликты" }));
+    await act(async () => {});
+    expect(props.beforeStart).toHaveBeenCalledOnce();
+    expect(mocks.start).toHaveBeenCalledExactlyOnceWith({
+      projectId: "project",
+      branch: "docs/task",
+      updateReview: conflictUpdate,
+    });
+    expect(props.onComplete).toHaveBeenCalledOnce();
+    if (status === "needs_resolution")
+      expect(mocks.push).toHaveBeenCalledExactlyOnceWith(
+        "/projects/project/changes?branch=docs%2Ftask&resolve=review",
+      );
+    else expect(mocks.push).not.toHaveBeenCalled();
+  },
+);
 
 it.each(["saving", "permissions"])(
   "does not navigate into conflict editing when blocked by %s",

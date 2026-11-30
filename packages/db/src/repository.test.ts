@@ -2916,6 +2916,89 @@ describe("reviews and checks", () => {
     expect(await repository.listChecks(stored?.id ?? "")).toEqual([]);
   });
 
+  it("invalidates checks only when a single review refresh changes its head SHA", async () => {
+    const fixture = await projectFixture();
+    const failedCheck = {
+      conclusion: "failure" as const,
+      durationMs: null,
+      id: "failed-check",
+      name: "checks",
+      required: true,
+      url: null,
+    };
+    const review = {
+      checks: [
+        failedCheck,
+        {
+          conclusion: "success" as const,
+          durationMs: null,
+          id: "old-preview",
+          name: "preview:deploy",
+          required: false,
+          url: "https://preview.test/1",
+        },
+      ],
+      details: {
+        headSha: "head-1",
+        readiness: { state: "ready" as const, reason: null },
+        labels: [],
+        approvals: null,
+        comments: [],
+        commentsComplete: true,
+      },
+      externalId: "1",
+      headSha: "head-1",
+      sourceBranch: "docs/update",
+      state: "open" as const,
+      targetBranch: "main",
+      title: "Update",
+      url: "https://git.test/review/1",
+    };
+    const otherReview = { ...review, externalId: "2", sourceBranch: "docs/other" };
+    await repository.replaceChangeRequests(fixture.projectId, [review, otherReview]);
+    const stored = await repository.findOpenChangeRequestByBranch(fixture.projectId, "docs/update");
+    const other = await repository.findOpenChangeRequestByBranch(fixture.projectId, "docs/other");
+    if (!stored || !other) throw new Error("Missing review fixtures");
+    const initialChecks = await repository.listChecks(stored.id);
+    const otherChecks = await repository.listChecks(other.id);
+
+    expect(await repository.upsertOpenReview({ ...review, projectId: fixture.projectId })).toEqual({
+      id: stored.id,
+    });
+    expect(await repository.listChecks(stored.id)).toEqual(initialChecks);
+    expect((await repository.listFailedCheckChangeRequestIds(fixture.projectId)).sort()).toEqual(
+      [stored.id, other.id].sort(),
+    );
+
+    const updated = {
+      ...review,
+      headSha: "head-2",
+      details: { ...review.details, headSha: "head-2" },
+      title: "Updated review",
+    };
+    expect(await repository.upsertOpenReview({ ...updated, projectId: fixture.projectId })).toEqual(
+      { id: stored.id },
+    );
+    expect(
+      await repository.findOpenChangeRequestByBranch(fixture.projectId, "docs/update"),
+    ).toMatchObject({ id: stored.id, head_sha: "head-2", title: "Updated review" });
+    expect(await repository.listChecks(stored.id)).toEqual([]);
+    expect(await repository.listChecks(other.id)).toEqual(otherChecks);
+    expect(await repository.listChangeRequests(fixture.projectId, "open")).toHaveLength(2);
+    expect(await repository.listFailedCheckChangeRequestIds(fixture.projectId)).toEqual([other.id]);
+
+    await repository.replaceChangeRequests(fixture.projectId, [
+      { ...updated, checks: [{ ...failedCheck, id: "current-failed-check" }] },
+      otherReview,
+    ]);
+    expect(await repository.listChecks(stored.id)).toEqual([
+      expect.objectContaining({ external_id: "current-failed-check", conclusion: "failure" }),
+    ]);
+    expect((await repository.listFailedCheckChangeRequestIds(fixture.projectId)).sort()).toEqual(
+      [stored.id, other.id].sort(),
+    );
+  });
+
   it("lists open project reviews with CI failures, including allowed failures, and clears resolved errors", async () => {
     const fixture = await projectFixture();
     const check = {

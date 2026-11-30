@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { BranchUpdateStrategy } from "@pushdocs/contracts";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { useBranchFreshness } from "./use-branch-freshness";
@@ -29,13 +30,23 @@ afterEach(() => {
 });
 
 it("updates the conflict action after refreshing the branch state", async () => {
+  const conflictUpdate = {
+    reviewId: "review",
+    expectedHeadSha: "installed",
+    expectedStrategy: BranchUpdateStrategy.Rebase,
+  };
   const fetch = vi
     .fn()
     .mockResolvedValueOnce(
       Response.json({ ...current, conflictReference: null, updateInProgress: false }),
     )
     .mockResolvedValueOnce(
-      Response.json({ ...current, conflictReference: "review", updateInProgress: true }),
+      Response.json({
+        ...current,
+        conflictReference: "review",
+        conflictUpdate,
+        updateInProgress: false,
+      }),
     );
   vi.stubGlobal("fetch", fetch);
   const { result } = renderHook(useBranchFreshness, { initialProps });
@@ -45,7 +56,8 @@ it("updates the conflict action after refreshing the branch state", async () => 
     await result.current.refresh();
   });
   expect(result.current.conflictReference).toBe("review");
-  expect(result.current.updateInProgress).toBe(true);
+  expect(result.current.conflictUpdate).toEqual(conflictUpdate);
+  expect(result.current.updateInProgress).toBe(false);
 });
 
 it.each(["revision", "disabled"])(

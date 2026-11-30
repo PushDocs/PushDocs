@@ -40,7 +40,10 @@ export async function GET(request: Request, context: { params: Promise<{ project
     }
     const payload = activeUpdate?.payload as { reviewId?: string } | undefined;
     const localReview = review?.details?.source?.isFork === false ? review : undefined;
+    const reviewTargetSha = branches.find((item) => item.name === localReview?.target_branch)?.sha;
+    const strategy = branchUpdateStrategy(localReview?.details);
     let conflictReference: string | null = null;
+    let conflictUpdate: BranchFreshness["conflictUpdate"];
     if (activeUpdate?.status === branchUpdateWaitingStatus) {
       if (!payload?.reviewId) conflictReference = branchUpdateConflictReference(activeUpdate.id);
       else if (localReview && branchUpdateMatchesReview(activeUpdate.payload, localReview))
@@ -48,10 +51,21 @@ export async function GET(request: Request, context: { params: Promise<{ project
     } else if (
       !activeUpdate &&
       localReview &&
+      remoteSha &&
+      localReview.head_sha === remoteSha &&
+      reviewTargetSha &&
+      localReview.details?.branchUpdatePolicy?.targetSha === reviewTargetSha &&
       hasBranchConflicts(localReview.details?.readiness.reason) &&
-      branchUpdateStrategy(localReview.details) === BranchUpdateStrategy.Merge
-    )
+      strategy
+    ) {
       conflictReference = localReview.id;
+      if (strategy === BranchUpdateStrategy.Rebase)
+        conflictUpdate = {
+          reviewId: localReview.id,
+          expectedHeadSha: remoteSha,
+          expectedStrategy: strategy,
+        };
+    }
     return Response.json(
       {
         remoteSha,
@@ -59,6 +73,7 @@ export async function GET(request: Request, context: { params: Promise<{ project
         defaultHeadSha,
         includesDefaultBranch,
         conflictReference,
+        ...(conflictUpdate ? { conflictUpdate } : {}),
         updateInProgress: Boolean(activeUpdate),
       } satisfies BranchFreshness,
       { headers: { "Cache-Control": "private, no-store" } },

@@ -62,6 +62,7 @@ const mocks = vi.hoisted(() => {
     start: vi.fn(),
     status: vi.fn(),
     refresh: vi.fn(),
+    push: vi.fn(),
     inspectConflicts: vi.fn(),
     checks: vi.fn().mockResolvedValue([]),
     failedCheckReviewIds: vi.fn().mockResolvedValue([]),
@@ -100,7 +101,9 @@ vi.mock("@/app/actions", () => ({
   startGitOperationAction: mocks.start,
   gitOperationStatusAction: mocks.status,
 }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mocks.refresh }) }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: mocks.refresh, push: mocks.push }),
+}));
 
 import { draftKey, writeDraft } from "@/components/draft-storage";
 import { gitOperationStore } from "@/components/git-operation-store";
@@ -298,6 +301,7 @@ it.each([
 it.each([
   { strategy: BranchUpdateStrategy.Merge, paused: false },
   { strategy: BranchUpdateStrategy.Merge, paused: true },
+  { strategy: BranchUpdateStrategy.Rebase, paused: false },
   { strategy: BranchUpdateStrategy.Rebase, paused: true },
 ])(
   "prioritizes switching over $strategy conflict resolution (paused: $paused)",
@@ -339,7 +343,11 @@ it.each([
     ).toBeTruthy();
     await act(async () => rememberProjectBranch("project", "docs/fix #1"));
     expect(screen.queryByRole("link", { name: "Переключиться на ветку" })).toBeNull();
-    expect(screen.getByRole("link", { name: "Исправить конфликты" })).toBeTruthy();
+    expect(
+      screen.getByRole(strategy === BranchUpdateStrategy.Rebase && !paused ? "button" : "link", {
+        name: "Исправить конфликты",
+      }),
+    ).toBeTruthy();
     await act(async () => rememberProjectBranch("project", "stable"));
     expect(screen.queryByRole("link", { name: "Исправить конфликты" })).toBeNull();
     expect(mocks.inspectConflicts).not.toHaveBeenCalled();
@@ -436,14 +444,19 @@ it("updates the selected MR's branch in place without changing the working branc
   expect(sessionStorage.getItem("pushdocs:branch:project")).toBe("other");
 });
 
-it("updates a conflicted rebase before offering to resolve its paused commit", async () => {
+it("starts and opens a conflicted rebase from the resolve action while MR refresh remains available", async () => {
   sessionStorage.setItem("pushdocs:branch:project", "docs/fix #1");
   mocks.start.mockResolvedValue("update");
   mocks.status.mockResolvedValue({ status: "needs_resolution" });
   const actions = await renderUpdateReview("conflict", BranchUpdateStrategy.Rebase);
   expect(actions.getByRole("heading", { name: "Есть конфликты" })).toBeTruthy();
   expect(actions.queryByRole("link", { name: "Исправить конфликты" })).toBeNull();
-  fireEvent.click(actions.getByRole("button", { name: "Обновить ветку" }));
+  expect(screen.getByRole("button", { name: "Обновить данные MR" })).toHaveProperty(
+    "disabled",
+    false,
+  );
+  expect(actions.queryByRole("button", { name: "Обновить ветку" })).toBeNull();
+  fireEvent.click(actions.getByRole("button", { name: "Исправить конфликты" }));
   await act(async () => {});
   expect(await screen.findByRole("link", { name: "Исправить конфликты" })).toBeTruthy();
   expect(
@@ -452,6 +465,9 @@ it("updates a conflicted rebase before offering to resolve its paused commit", a
     }),
   ).toBeNull();
   expect(mocks.start).toHaveBeenCalledOnce();
+  expect(mocks.push).toHaveBeenCalledExactlyOnceWith(
+    "/projects/project/changes?branch=docs%2Ffix+%231&resolve=selected",
+  );
 });
 
 it.each(["behind", "conflict"])(

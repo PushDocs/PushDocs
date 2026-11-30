@@ -207,7 +207,7 @@ it("returns to normal changes when a completed operation link is reloaded", asyn
 });
 
 it.each(["conflict", "dirty"])(
-  "starts with an update action for a rebase branch reported as %s",
+  "starts conflict resolution directly for a rebase branch reported as %s",
   async (reason) => {
     repository.listDraftFiles.mockResolvedValueOnce([]);
     repository.listAttachmentsForBranch.mockResolvedValueOnce([]);
@@ -231,8 +231,8 @@ it.each(["conflict", "dirty"])(
       }),
     );
     expect(html.match(/class="branch-notice /g)).toHaveLength(1);
-    expect(html).toContain("Обновить ветку");
-    expect(html).not.toContain("Исправить конфликты");
+    expect(html).toContain("Исправить конфликты");
+    expect(html).not.toContain("Обновить ветку");
   },
 );
 
@@ -382,8 +382,8 @@ it.each(["conflict", "dirty"])(
     const conflictHtml = await renderPage();
     expect(conflictHtml.match(/class="branch-notice /g)).toHaveLength(1);
     expect(conflictHtml).toContain("Есть конфликты");
-    expect(conflictHtml).toContain("Обновить ветку");
-    expect(conflictHtml).not.toContain("Исправить конфликты");
+    expect(conflictHtml).toContain("Исправить конфликты");
+    expect(conflictHtml).not.toContain("Обновить ветку");
     expect(conflictHtml).not.toContain("Сохраните текущие правки");
     expect(conflictHtml).toContain('aria-label="Обновление ветки"');
 
@@ -511,16 +511,25 @@ it("keeps recovery of a prepared update available after the MR closes", async ()
 
 it.each(
   ["merge", "rebase"].flatMap((strategy) =>
-    ["open", "closed", "merged", "missing"].map((state) => ({ strategy, state })),
+    ["open", "closed", "merged", "missing"].flatMap((state) =>
+      [false, true].map((hasDrafts) => ({ strategy, state, hasDrafts })),
+    ),
   ),
 )(
-  "offers cancellation of the active paused $strategy for a $state MR",
-  async ({ strategy, state }) => {
+  "uses the current MR and preserves paused $strategy recovery for a $state MR (drafts: $hasDrafts)",
+  async ({ strategy, state, hasDrafts }) => {
+    if (!hasDrafts) {
+      repository.listDraftFiles.mockResolvedValueOnce([]);
+      repository.listAttachmentsForBranch.mockResolvedValueOnce([]);
+    }
     repository.findOpenChangeRequestByBranch.mockResolvedValueOnce({
       id: "new-mr",
       source_branch: "fix",
+      target_branch: "stable",
       state: "open",
       title: "Another MR on the same branch",
+      provider_url: "https://git.example/new-mr",
+      details: { source: { isFork: false }, readiness: { state: "ready", reason: null } },
     });
     repository.getActiveReviewBranchUpdate.mockResolvedValueOnce({
       id: "update-job",
@@ -562,7 +571,20 @@ it.each(
     expect(html.match(/class="branch-notice /g)).toHaveLength(1);
     expect(html).not.toContain("Создать MR");
     expect(html.includes("Исправить конфликты")).toBe(state === "open");
+    expect(html.includes("resolve=mr")).toBe(state === "open");
     expect(html).not.toContain("resolve=new-mr");
+    expect(html.match(/href="\/projects\/project\/reviews\?review=new-mr"/g)).toHaveLength(1);
+    expect(html).not.toContain('href="https://git.example/mr"');
+    expect(html).not.toContain('href="/projects/project/reviews?review=mr"');
+    if (hasDrafts) {
+      expect(html).toContain("Открыть MR: Another MR on the same branch");
+      expect(submitChangesProps.mock.calls.at(-1)?.[0].reviewTitle).toBe(
+        "Another MR on the same branch",
+      );
+    } else {
+      expect(html).toContain('<li class="active" aria-current="step"><span>3</span>MR</li>');
+      expect(html).not.toContain("empty-state--merged");
+    }
   },
 );
 
