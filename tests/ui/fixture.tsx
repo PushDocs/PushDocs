@@ -285,6 +285,7 @@ function App() {
     const branchAction = (
       <ReviewBranchAction
         projectId="project"
+        defaultBranch="stable"
         ownerId="user"
         provider="gitlab"
         canWrite
@@ -331,7 +332,14 @@ function App() {
         <ReviewMissingBranchNotice
           projectId="project"
           defaultBranch="stable"
-          reviewBranches={[branch]}
+          branchReviews={[
+            {
+              ...review,
+              external_id: "7",
+              state: "open",
+              title: "Documentation",
+            },
+          ]}
           reviewLabel="MR"
         />
         <div className="reviews-layout">

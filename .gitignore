@@ -1,4 +1,5 @@
 .DS_Store
+output/
 
 # Logs
 logs
@@ -82,9 +83,10 @@ output/ci/
 .cache
 .parcel-cache
 
-# Next.js build output
+# Next.js generated files
 .next
 out
+/apps/web/next-env.d.ts
 
 # Turborepo cache
 .turbo/

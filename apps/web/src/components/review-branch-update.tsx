@@ -11,7 +11,8 @@ import {
 import { GitMerge, LoaderCircle } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { projectChangesHref } from "@/lib/project-paths";
 import { BranchConflictNotice } from "./branch-conflicts";
 import { BranchNotice } from "./branch-notice";
 import { listLocalDrafts } from "./draft-storage";
@@ -39,6 +40,7 @@ export function ReviewBranchUpdate({
   pendingChangesHref,
   actionOnly = false,
   disableReadOnlyAction = false,
+  showResolveAction = true,
 }: {
   projectId: string;
   ownerId: string;
@@ -51,6 +53,7 @@ export function ReviewBranchUpdate({
   pendingChangesHref?: string;
   actionOnly?: boolean;
   disableReadOnlyAction?: boolean;
+  showResolveAction?: boolean;
   review: {
     id: string;
     head_sha?: string | null;
@@ -64,6 +67,11 @@ export function ReviewBranchUpdate({
   const reviewLabel = provider === "gitlab" ? "MR" : "PR";
   const router = useRouter();
   const [needsResolution, setNeedsResolution] = useState(false);
+  const resolveAfterUpdate = useRef<string | null>(null);
+  const resolutionHref = projectChangesHref(projectId, {
+    branch: review.source_branch,
+    resolve: review.id,
+  });
   const { hasChanges: localChanges, refresh: refreshLocalChanges } = useLocalDraftState(
     projectId,
     ownerId,
@@ -73,6 +81,7 @@ export function ReviewBranchUpdate({
   const pendingHref = localChanges ? localChangesHref : pendingChangesHref;
   const strategy = activeStrategy ?? branchUpdateStrategy(review.details);
   const knownConflicts = hasBranchConflicts(review.details?.readiness.reason);
+  const startsConflictResolution = knownConflicts && activeStrategy === undefined;
   const headSha = activeHeadSha ?? review.head_sha ?? review.details?.headSha;
   const allowed =
     canWrite &&
@@ -88,6 +97,9 @@ export function ReviewBranchUpdate({
     onComplete: () => router.refresh(),
     onNeedsResolution: () => {
       setNeedsResolution(true);
+      if (resolveAfterUpdate.current === resolutionHref && showResolveAction)
+        router.push(resolutionHref);
+      resolveAfterUpdate.current = null;
       router.refresh();
     },
   });
@@ -110,6 +122,8 @@ export function ReviewBranchUpdate({
       refreshLocalChanges();
       return;
     }
+    resolveAfterUpdate.current =
+      startsConflictResolution && showResolveAction ? resolutionHref : null;
     await start({
       projectId,
       branch: review.source_branch,
@@ -133,6 +147,7 @@ export function ReviewBranchUpdate({
         pendingChangesHref={pendingChangesHref}
         actionOnly={actionOnly}
         disableReadOnlyAction={disableReadOnlyAction}
+        showResolveAction={showResolveAction}
       />
     );
   return (
@@ -157,7 +172,7 @@ export function ReviewBranchUpdate({
               {pendingBranchChangesLabels.action}
             </Link>
           ) : null
-        ) : (
+        ) : !startsConflictResolution || showResolveAction ? (
           <button
             className="pd-button pd-button--primary"
             type="button"
@@ -177,9 +192,13 @@ export function ReviewBranchUpdate({
             ) : (
               <GitMerge aria-hidden size={15} />
             )}
-            {busy ? branchSyncLabels.busy : branchUpdateLabels.idle}
+            {busy
+              ? branchSyncLabels.busy
+              : startsConflictResolution
+                ? branchConflictLabels.action
+                : branchUpdateLabels.idle}
           </button>
-        )
+        ) : null
       }
       message={
         statusMessage ? (

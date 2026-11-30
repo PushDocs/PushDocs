@@ -7,12 +7,11 @@ import {
   branchUpdateLimits,
   type RebaseProgress,
 } from "@pushdocs/contracts";
-import { Kysely, PostgresDialect, sql } from "kysely";
-import type { Pool } from "pg";
-import { DataType, newDb } from "pg-mem";
+import { type Kysely, sql } from "kysely";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { resolvedBranchUpdatePolicy } from "../../../tests/fixtures/branch-update-policy";
+import { createMemoryDatabase } from "../../../tests/fixtures/database";
 import { decryptSecret } from "./crypto";
 import { checkDatabase, closeDatabase, createDatabase, getDatabase } from "./database";
 import { appendEvent } from "./events";
@@ -23,64 +22,6 @@ import { totpCode } from "./totp";
 
 let database: Kysely<Database>;
 let repository: PushDocsRepository;
-
-async function createMemoryDatabase(): Promise<Kysely<Database>> {
-  const memory = newDb({ noAstCoverageCheck: true });
-  memory.public.registerOperator({
-    implementation: (value, pattern) => !new RegExp(pattern).test(value),
-    left: DataType.text,
-    operator: "!~",
-    returns: DataType.bool,
-    right: DataType.text,
-  });
-  memory.public.registerFunction({
-    args: [DataType.text, DataType.text],
-    implementation: () => true,
-    name: "has_schema_privilege",
-    returns: DataType.bool,
-  });
-  memory.public.registerFunction({
-    args: [DataType.integer, DataType.integer],
-    implementation: () => null,
-    name: "col_description",
-    returns: DataType.text,
-  });
-  memory.public.registerFunction({
-    args: [DataType.text],
-    implementation: (value) => value,
-    name: "quote_ident",
-    returns: DataType.text,
-  });
-  memory.public.registerFunction({
-    args: [DataType.text, DataType.text],
-    implementation: () => null,
-    name: "pg_get_serial_sequence",
-    returns: DataType.text,
-  });
-  memory.public.registerFunction({
-    args: [DataType.integer],
-    implementation: () => 1,
-    name: "pg_advisory_xact_lock",
-    returns: DataType.integer,
-  });
-  memory.registerExtension("pgcrypto", (schema) => {
-    schema.registerFunction({
-      implementation: randomUUID,
-      impure: true,
-      name: "gen_random_uuid",
-      returns: DataType.uuid,
-    });
-  });
-  const adapter = memory.adapters.createPg();
-  const result = new Kysely<Database>({
-    dialect: new PostgresDialect({ pool: new adapter.Pool() as unknown as Pool }),
-  });
-  await migrateToLatest(result);
-  await sql`alter table change_set_conflicts drop constraint change_set_conflicts_constraint_1`.execute(
-    result,
-  );
-  return result;
-}
 
 beforeEach(async () => {
   vi.spyOn(console, "log").mockImplementation(() => undefined);
@@ -210,6 +151,238 @@ async function reviewUpdateFixture() {
   };
   return { ...fixture, review, input, prepared };
 }
+
+async function branchOnlyUpdateFixture(strategy = BranchUpdateStrategy.Merge) {
+  const f = await synchronizedProject();
+  await repository.replaceImportedDocuments(f.projectId, "docs/task", "task-head", [
+    {
+      path: "docs/intro.md",
+      content: "# Task",
+      contentHash: "task",
+      title: "Task",
+      locale: "default",
+      version: "current",
+    },
+  ]);
+  const input = {
+    projectId: f.projectId,
+    branch: "docs/task",
+    sourceBranch: "main",
+    expectedHeadSha: "task-head",
+    updatePolicy: resolvedBranchUpdatePolicy({ strategy, targetSha: "head-1" }),
+    repositoryKey: "repository-key",
+    userId: f.operatorId,
+  };
+  return { ...f, input };
+}
+
+it.each([BranchUpdateStrategy.Merge, BranchUpdateStrategy.Rebase])(
+  "queues one branch-only %s operation without a review",
+  async (strategy) => {
+    const f = await branchOnlyUpdateFixture(strategy);
+    const id = await repository.queueBranchUpdate(f.input);
+    expect(await repository.queueBranchUpdate(f.input)).toBe(id);
+    expect(await repository.listChangeRequests(f.projectId)).toEqual([]);
+    const operation = await repository.getBranchUpdateOperation(f.projectId, id);
+    expect(operation?.payload).toMatchObject({
+      branchOnly: true,
+      strategy,
+      expectedHeadSha: "task-head",
+      repositoryKey: "repository-key",
+    });
+    await expect(
+      repository.queueBranchUpdate({ ...f.input, expectedHeadSha: "new-head" }),
+    ).rejects.toThrow("уже обновляется");
+  },
+);
+
+it("persists and continues a branch-only merge with idempotent decisions and recovery", async () => {
+  const f = await branchOnlyUpdateFixture();
+  const id = await repository.queueBranchUpdate(f.input);
+  expect(await repository.getBranchUpdateOperation(f.projectId, "not-a-uuid")).toBeUndefined();
+  await database
+    .updateTable("jobs")
+    .set({ status: "running", attempts: 1 })
+    .where("id", "=", id)
+    .execute();
+  const snapshot: BranchConflictSnapshot = {
+    branch: "docs/task",
+    sourceBranch: "main",
+    parentSha: "task-head",
+    sourceSha: "head-1",
+    updatePolicy: f.input.updatePolicy,
+    merge: { operationId: id, conflictId: "merge-token" },
+    files: [
+      {
+        path: "docs/intro.md",
+        kind: "text",
+        baseContent: "Base",
+        oursContent: "Ours",
+        theirsContent: "Theirs",
+        oursExists: true,
+        theirsExists: true,
+      },
+    ],
+  };
+  await repository.pauseMergeUpdate(id, 1, snapshot, "repository-key");
+  expect(await repository.listBranchesNeedingAttention(f.projectId)).toContain("docs/task");
+  expect(await repository.getMcpOperation(f.projectId, id)).toMatchObject({
+    result: { needsConflictResolution: true, comparisonKind: "merge" },
+  });
+  expect(
+    (await repository.getMcpConflictInspection(f.projectId, id))?.externalReviewId,
+  ).toBeUndefined();
+  const continuation = {
+    projectId: f.projectId,
+    operationId: id,
+    conflictId: "merge-token",
+    userId: f.operatorId,
+    files: [{ path: "docs/intro.md", choice: BranchConflictChoice.Ours }],
+  };
+  await expect(
+    repository.continueMergeUpdate({ ...continuation, conflictId: "stale" }),
+  ).rejects.toThrow("изменился");
+  expect(await repository.continueMergeUpdate(continuation)).toBe(id);
+  expect(await repository.continueMergeUpdate(continuation)).toBe(id);
+  await expect(
+    repository.continueMergeUpdate({
+      ...continuation,
+      files: [{ path: "docs/intro.md", choice: BranchConflictChoice.Theirs }],
+    }),
+  ).rejects.toThrow("другое решение");
+  await database.updateTable("jobs").set({ status: "failed" }).where("id", "=", id).execute();
+  expect(await repository.getActiveReviewBranchUpdate(f.projectId, "docs/task")).toMatchObject({
+    id,
+  });
+  expect(await repository.retryReviewBranchUpdate(f.projectId, id, f.operatorId)).toBe(id);
+  expect((await repository.getBranchUpdateOperation(f.projectId, id))?.payload).toMatchObject({
+    resolutionSnapshot: snapshot,
+    resolutionFiles: continuation.files,
+  });
+});
+
+it("cancels a paused branch-only merge and releases its attention and reservation", async () => {
+  const f = await branchOnlyUpdateFixture();
+  const id = await repository.queueBranchUpdate(f.input);
+  await database
+    .updateTable("jobs")
+    .set({ status: "running", attempts: 1 })
+    .where("id", "=", id)
+    .execute();
+  await repository.pauseMergeUpdate(
+    id,
+    1,
+    {
+      branch: "docs/task",
+      sourceBranch: "main",
+      parentSha: "task-head",
+      sourceSha: "head-1",
+      files: [],
+      updatePolicy: f.input.updatePolicy,
+      merge: { operationId: id, conflictId: "token" },
+    },
+    "repository-key",
+  );
+  await repository.cancelRebaseUpdate(f.projectId, id, "token", f.operatorId);
+  expect(await repository.listBranchesNeedingAttention(f.projectId)).toEqual([]);
+  expect(await repository.getActiveReviewBranchUpdate(f.projectId, "docs/task")).toBeUndefined();
+  expect(await repository.getBranchUpdateOperation(f.projectId, id)).toBeUndefined();
+});
+
+it("cancels a paused merge after its MR closes and makes the branch editable again", async () => {
+  const f = await reviewUpdateFixture();
+  const details = f.review.details;
+  if (!details) throw new Error("Missing review details");
+  const updatePolicy = resolvedBranchUpdatePolicy({
+    strategy: BranchUpdateStrategy.Merge,
+    targetSha: "head-1",
+  });
+  await database
+    .updateTable("change_requests")
+    .set({
+      details: JSON.stringify({
+        ...details,
+        branchUpdatePolicy: updatePolicy,
+        readiness: { state: "blocked", reason: "behind" },
+      }),
+    })
+    .where("id", "=", f.review.id)
+    .execute();
+  const id = await repository.queueReviewBranchUpdate({
+    ...f.input,
+    expectedStrategy: BranchUpdateStrategy.Merge,
+  });
+  await database
+    .updateTable("jobs")
+    .set({ status: "running", attempts: 1 })
+    .where("id", "=", id)
+    .execute();
+  await repository.pauseMergeUpdate(
+    id,
+    1,
+    {
+      branch: "docs/task",
+      sourceBranch: "main",
+      parentSha: "task-head",
+      sourceSha: "head-1",
+      files: [],
+      updatePolicy,
+      merge: { operationId: id, conflictId: "merge-token" },
+    },
+    "repository-key",
+  );
+  await database
+    .updateTable("change_requests")
+    .set({ state: "closed", head_sha: null, details: null })
+    .where("id", "=", f.review.id)
+    .execute();
+  const draft = {
+    projectId: f.projectId,
+    branch: "docs/task",
+    path: "docs/next.md",
+    content: "# Next",
+    userId: f.operatorId,
+  };
+  await expect(repository.createDraftDocument(draft)).rejects.toThrow("Ветка обновляется");
+  await expect(
+    repository.cancelRebaseUpdate(f.projectId, id, "stale-token", f.operatorId),
+  ).rejects.toThrow("ожидания");
+  await repository.cancelRebaseUpdate(f.projectId, id, "merge-token", f.operatorId);
+  await repository.cancelRebaseUpdate(f.projectId, id, "merge-token", f.operatorId);
+  expect(await repository.getActiveReviewBranchUpdate(f.projectId, "docs/task")).toBeUndefined();
+  await repository.createDraftDocument(draft);
+  expect(await repository.getWorkingFile(f.projectId, "docs/task", draft.path)).toMatchObject({
+    content: draft.content,
+  });
+  expect((await repository.getBranchState(f.projectId, "docs/task")).branch.head_commit_sha).toBe(
+    "task-head",
+  );
+});
+
+it("blocks branch-only updates for saved drafts and protected branches", async () => {
+  const f = await branchOnlyUpdateFixture();
+  await database
+    .updateTable("branch_contexts")
+    .set({ is_protected: true })
+    .where("project_id", "=", f.projectId)
+    .where("full_ref", "=", "docs/task")
+    .execute();
+  await expect(repository.queueBranchUpdate(f.input)).rejects.toThrow("недоступны");
+  await database
+    .updateTable("branch_contexts")
+    .set({ is_protected: false })
+    .where("project_id", "=", f.projectId)
+    .where("full_ref", "=", "docs/task")
+    .execute();
+  await repository.createDraftDocument({
+    projectId: f.projectId,
+    branch: "docs/task",
+    path: "docs/new.md",
+    content: "# Draft",
+    userId: f.operatorId,
+  });
+  await expect(repository.queueBranchUpdate(f.input)).rejects.toThrow("текущие изменения");
+});
 
 async function failedReviewUpdateFixture(state: "closed" | "merged" = "merged") {
   const fixture = await reviewUpdateFixture();
@@ -2743,6 +2916,161 @@ describe("reviews and checks", () => {
     expect(await repository.listChecks(stored?.id ?? "")).toEqual([]);
   });
 
+  it("invalidates checks only when a single review refresh changes its head SHA", async () => {
+    const fixture = await projectFixture();
+    const failedCheck = {
+      conclusion: "failure" as const,
+      durationMs: null,
+      id: "failed-check",
+      name: "checks",
+      required: true,
+      url: null,
+    };
+    const review = {
+      checks: [
+        failedCheck,
+        {
+          conclusion: "success" as const,
+          durationMs: null,
+          id: "old-preview",
+          name: "preview:deploy",
+          required: false,
+          url: "https://preview.test/1",
+        },
+      ],
+      details: {
+        headSha: "head-1",
+        readiness: { state: "ready" as const, reason: null },
+        labels: [],
+        approvals: null,
+        comments: [],
+        commentsComplete: true,
+      },
+      externalId: "1",
+      headSha: "head-1",
+      sourceBranch: "docs/update",
+      state: "open" as const,
+      targetBranch: "main",
+      title: "Update",
+      url: "https://git.test/review/1",
+    };
+    const otherReview = { ...review, externalId: "2", sourceBranch: "docs/other" };
+    await repository.replaceChangeRequests(fixture.projectId, [review, otherReview]);
+    const stored = await repository.findOpenChangeRequestByBranch(fixture.projectId, "docs/update");
+    const other = await repository.findOpenChangeRequestByBranch(fixture.projectId, "docs/other");
+    if (!stored || !other) throw new Error("Missing review fixtures");
+    const initialChecks = await repository.listChecks(stored.id);
+    const otherChecks = await repository.listChecks(other.id);
+
+    expect(await repository.upsertOpenReview({ ...review, projectId: fixture.projectId })).toEqual({
+      id: stored.id,
+    });
+    expect(await repository.listChecks(stored.id)).toEqual(initialChecks);
+    expect((await repository.listFailedCheckChangeRequestIds(fixture.projectId)).sort()).toEqual(
+      [stored.id, other.id].sort(),
+    );
+
+    const updated = {
+      ...review,
+      headSha: "head-2",
+      details: { ...review.details, headSha: "head-2" },
+      title: "Updated review",
+    };
+    expect(await repository.upsertOpenReview({ ...updated, projectId: fixture.projectId })).toEqual(
+      { id: stored.id },
+    );
+    expect(
+      await repository.findOpenChangeRequestByBranch(fixture.projectId, "docs/update"),
+    ).toMatchObject({ id: stored.id, head_sha: "head-2", title: "Updated review" });
+    expect(await repository.listChecks(stored.id)).toEqual([]);
+    expect(await repository.listChecks(other.id)).toEqual(otherChecks);
+    expect(await repository.listChangeRequests(fixture.projectId, "open")).toHaveLength(2);
+    expect(await repository.listFailedCheckChangeRequestIds(fixture.projectId)).toEqual([other.id]);
+
+    await repository.replaceChangeRequests(fixture.projectId, [
+      { ...updated, checks: [{ ...failedCheck, id: "current-failed-check" }] },
+      otherReview,
+    ]);
+    expect(await repository.listChecks(stored.id)).toEqual([
+      expect.objectContaining({ external_id: "current-failed-check", conclusion: "failure" }),
+    ]);
+    expect((await repository.listFailedCheckChangeRequestIds(fixture.projectId)).sort()).toEqual(
+      [stored.id, other.id].sort(),
+    );
+  });
+
+  it("lists open project reviews with CI failures, including allowed failures, and clears resolved errors", async () => {
+    const fixture = await projectFixture();
+    const check = {
+      conclusion: "failure" as const,
+      durationMs: null,
+      id: "failed",
+      name: "checks",
+      required: true,
+      url: null,
+    };
+    const review = {
+      checks: [check],
+      externalId: "required",
+      headSha: "head-1",
+      sourceBranch: "docs/update",
+      state: "open" as const,
+      targetBranch: "main",
+      title: "Update",
+      url: "https://git.test/review/1",
+    };
+    const snapshot = [
+      review,
+      {
+        ...review,
+        externalId: "optional",
+        checks: [
+          { ...check, required: false },
+          { ...check, id: "another-failure", required: false },
+        ],
+      },
+      ...(["success", "running", "skipped", "neutral"] as const).map((conclusion) => ({
+        ...review,
+        externalId: conclusion,
+        checks: [{ ...check, conclusion }],
+      })),
+      { ...review, externalId: "empty", checks: [] },
+      { ...review, externalId: "closed", state: "closed" as const },
+      { ...review, externalId: "merged", state: "merged" as const },
+      { ...review, externalId: "no-head", headSha: null },
+    ];
+    await repository.replaceChangeRequests(fixture.projectId, snapshot);
+    const otherProject = await repository.createProject({
+      connectionId: fixture.connectionId,
+      defaultBranch: "main",
+      name: "Other Docs",
+      operatorUserId: fixture.operatorId,
+      repositoryFullName: "acme/other-docs",
+      repositoryProviderId: "43",
+      repositoryUrl: "https://gitlab.example.test/acme/other-docs.git",
+      rootPath: ".",
+      slug: "other-docs",
+    });
+    await repository.replaceChangeRequests(otherProject.id, [review]);
+
+    const reviews = await repository.listChangeRequests(fixture.projectId);
+    const expectedIds = reviews
+      .filter((row) => ["required", "optional"].includes(row.external_id))
+      .map((row) => row.id);
+    expect((await repository.listFailedCheckChangeRequestIds(fixture.projectId)).sort()).toEqual(
+      expectedIds.sort(),
+    );
+
+    await repository.replaceChangeRequests(
+      fixture.projectId,
+      snapshot.map((row) => ({
+        ...row,
+        checks: row.checks.map((item) => ({ ...item, conclusion: "success" as const })),
+      })),
+    );
+    expect(await repository.listFailedCheckChangeRequestIds(fixture.projectId)).toEqual([]);
+  });
+
   it("replaces provider reviews and their checks", async () => {
     const fixture = await projectFixture();
     await repository.replaceChangeRequests(fixture.projectId, [
@@ -3866,6 +4194,38 @@ describe("working tree projection", () => {
       "Branch not found",
     );
   });
+  it("rejects a replaced change set even when its revision matches", async () => {
+    const fixture = await synchronizedProject();
+    const input = {
+      projectId: fixture.projectId,
+      userId: fixture.operatorId,
+      branch: "main",
+      expectedRevision: 0,
+      files: [{ path: "docs/intro.md", content: "# Changed" }],
+    };
+    const saved = await repository.stageFiles(input);
+    await expect(
+      repository.stageFiles({
+        ...input,
+        expectedRevision: saved.revision,
+        expectedChangeSetId: "another-set",
+        files: [{ path: "docs/intro.md", content: "# Restored" }],
+      }),
+    ).rejects.toThrow(RevisionConflictError);
+    expect(
+      (await repository.getWorkingFile(fixture.projectId, "main", "docs/intro.md"))?.content,
+    ).toBe("# Changed");
+    await repository.stageFiles({
+      ...input,
+      expectedRevision: saved.revision,
+      expectedChangeSetId: saved.changeSetId,
+      files: [{ path: "docs/intro.md", content: "# Restored" }],
+    });
+    expect(
+      (await repository.getWorkingFile(fixture.projectId, "main", "docs/intro.md"))?.content,
+    ).toBe("# Restored");
+  });
+
   it("rejects malformed operations and collisions without partial application", async () => {
     const fixture = await synchronizedProject();
     const input = {

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ChangeReview } from "./change-review";
+import { DiffRevertHistory } from "./diff-revert-history";
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: vi.fn() }) }));
 vi.mock("next/link", () => ({ default: (props: Record<string, unknown>) => <a {...props} /> }));
@@ -37,7 +38,7 @@ it("navigates between text diffs and keeps the source branch in the edit link", 
   fireEvent.click(screen.getByRole("button", { name: "Следующий файл" }));
   expect(screen.getByText("New article")).toBeTruthy();
   expect(screen.getByRole("link", { name: "Открыть файл" }).getAttribute("href")).toBe(
-    "/projects/p/documents?branch=docs%2Ffix&path=docs%2Fnew.md",
+    "/projects/p/documents?branch=docs%2Ffix&path=docs%2Fnew.md&line=1&from=changes",
   );
   expect(screen.getByRole("button", { name: "Следующий файл" })).toHaveProperty("disabled", true);
   fireEvent.click(screen.getByRole("button", { name: "Предыдущий файл" }));
@@ -175,6 +176,26 @@ it("filters group counts, hides empty groups and restores the selected image aft
   expect(screen.getByText("After docs/a.md")).toBeTruthy();
 });
 
+it("returns to the selected file and preserves the search and line in editor links", () => {
+  render(
+    <ChangeReview
+      projectId="p"
+      branch="fix"
+      files={mixedFiles}
+      initialPath="docs/z.mdx"
+      initialQuery="docs/"
+      initialLine={3}
+    />,
+  );
+  expect(screen.getByRole("searchbox")).toHaveProperty("value", "docs/");
+  expect(screen.getByRole("option", { name: "docs/z.mdx M" }).getAttribute("aria-selected")).toBe(
+    "true",
+  );
+  expect(screen.getByRole("link", { name: "Открыть файл" }).getAttribute("href")).toBe(
+    "/projects/p/documents?branch=fix&path=docs%2Fz.mdx&line=3&from=changes&search=docs%2F",
+  );
+});
+
 const manyFiles = Array.from({ length: 10_000 }, (_, index) => ({
   path: `docs/section-${Math.floor(index / 100)}/file-${index}.md`,
   operation: "modify",
@@ -301,7 +322,7 @@ it("offers rollback only for editable changes, including admin-only configuratio
       projectId="p"
       branch="fix"
       files={[config]}
-      revertContext={{ revision: 1, ownerId: "user", canEditConfig: false }}
+      revertContext={{ revision: 1, headSha: "head", ownerId: "user", canEditConfig: false }}
     />,
   );
   expect(screen.queryByRole("button", { name: "Откатить изменения" })).toBeNull();
@@ -310,8 +331,116 @@ it("offers rollback only for editable changes, including admin-only configuratio
       projectId="p"
       branch="fix"
       files={[config]}
-      revertContext={{ revision: 1, ownerId: "user", canEditConfig: true }}
+      revertContext={{ revision: 1, headSha: "head", ownerId: "user", canEditConfig: true }}
     />,
   );
   expect(screen.getByRole("button", { name: "Откатить изменения" })).toBeTruthy();
+});
+
+it.each([
+  { operation: "modify", before: "old", after: "new", existed: true, status: "M" },
+  { operation: "add", before: "", after: "new", existed: false, status: "A" },
+  { operation: "delete", before: "old", after: "", existed: true, status: "D" },
+])("marks a fully reverted $operation file until its edits are restored", async (change) => {
+  const file = { ...change, path: "docs/a.md", binary: false };
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({
+        content: file.before,
+        revision: 8,
+        undoToken: "undo",
+        undoHeadSha: "head",
+        undoBlocks: [{ index: 0, start: 0, end: file.before.length }],
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        content: file.operation === "delete" ? null : file.after,
+        revision: 9,
+      }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  const review = (files: (typeof file)[], revision: number) => (
+    <DiffRevertHistory projectId="p" branch="fix" canWrite>
+      <ChangeReview
+        projectId="p"
+        branch="fix"
+        files={files}
+        revertContext={{ revision, headSha: "head", ownerId: "user", canEditConfig: true }}
+      />
+    </DiffRevertHistory>
+  );
+  const view = render(review([file], 7));
+  expect(screen.getByRole("option", { name: `${file.path} ${file.status}` })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Откатить изменения" }));
+  fireEvent.click(screen.getByRole("button", { name: "Откатить файл" }));
+  const revertedName = `${file.path} Изменения отменены. Можно вернуть правки.`;
+  expect((await screen.findByRole("option", { name: revertedName })).dataset.reverted).toBe("true");
+  view.rerender(review([], 8));
+  expect(screen.getByRole("option", { name: revertedName }).dataset.reverted).toBe("true");
+  expect(screen.getByTitle("Изменения отменены. Можно вернуть правки.")).toBeTruthy();
+  fireEvent.keyDown(document, { code: "KeyZ", ctrlKey: true });
+  await waitFor(() =>
+    expect(
+      screen.getByRole("option", { name: `${file.path} ${file.status}` }).dataset.reverted,
+    ).toBeUndefined(),
+  );
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("marks a file only after its last changed line is reverted", async () => {
+  const file = {
+    path: "docs/a.md",
+    operation: "modify",
+    before: "old\nkeep\nlast",
+    after: "new\nkeep\nchanged",
+    existed: true,
+    binary: false,
+  };
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({
+        content: "old\nkeep\nchanged",
+        revision: 8,
+        undoToken: "first",
+        undoBlocks: [{ index: 0, start: 0, end: 4 }],
+      }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({
+        content: file.before,
+        revision: 9,
+        undoToken: "last",
+        undoBlocks: [{ index: 0, start: 9, end: 13 }],
+      }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  render(
+    <DiffRevertHistory projectId="p" branch="fix" canWrite>
+      <ChangeReview
+        projectId="p"
+        branch="fix"
+        files={[file]}
+        revertContext={{ revision: 7, headSha: "head", ownerId: "user", canEditConfig: true }}
+      />
+    </DiffRevertHistory>,
+  );
+  const revertLine = () => {
+    fireEvent.click(screen.getAllByRole("button", { name: "Откатить строку" })[0] as HTMLElement);
+    fireEvent.click(screen.getByRole("button", { name: "Подтвердить откат" }));
+  };
+  revertLine();
+  await screen.findByRole("button", { name: "Вернуть изменения" });
+  expect(screen.getByRole("option", { name: "docs/a.md M" }).dataset.reverted).toBeUndefined();
+  revertLine();
+  expect(
+    (
+      await screen.findByRole("option", {
+        name: "docs/a.md Изменения отменены. Можно вернуть правки.",
+      })
+    ).dataset.reverted,
+  ).toBe("true");
+  expect(fetch).toHaveBeenCalledTimes(2);
 });

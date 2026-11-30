@@ -17,6 +17,7 @@ import {
   ReviewMissingBranchNotice,
 } from "@/components/review-branch-context";
 import { ReviewInformation, ReviewReadiness } from "@/components/review-information";
+import { branchUpdateMatchesReview } from "@/lib/branch-review";
 import { externalPreviewUrl } from "@/lib/external-preview";
 import { repository, requireUser } from "@/lib/server";
 
@@ -33,7 +34,12 @@ export default async function ReviewsPage({
   const store = repository();
   const project = await store.getProjectForUser(user.id, projectId);
   if (!project) return <div className="not-found-panel">Проект не найден.</div>;
-  const reviews = await store.listChangeRequests(projectId, "open");
+  const [allReviews, failedCheckReviewIds] = await Promise.all([
+    store.listChangeRequests(projectId),
+    store.listFailedCheckChangeRequestIds(projectId),
+  ]);
+  const reviewsWithCiFailures = new Set(failedCheckReviewIds);
+  const reviews = allReviews.filter((review) => review.state === "open");
   const selected =
     reviews.find((review) => review.id === query.review) ??
     reviews.find((review) => review.source_branch === query.branch) ??
@@ -52,6 +58,11 @@ export default async function ReviewsPage({
   const activeUpdate = selected
     ? await store.getActiveReviewBranchUpdate(projectId, selected.source_branch)
     : undefined;
+  const matchingUpdate =
+    activeUpdate && selected && branchUpdateMatchesReview(activeUpdate.payload, selected)
+      ? activeUpdate
+      : undefined;
+  const anotherUpdate = Boolean(activeUpdate && !matchingUpdate);
   const reviewLabel = project.provider === "gitlab" ? "MR" : "PR";
   const hasBranchNotice = Boolean(
     selected &&
@@ -63,26 +74,28 @@ export default async function ReviewsPage({
     selected && hasBranchNotice
       ? await store.getBranchConflictBlockers(projectId, selected.source_branch)
       : undefined;
-  const activePayload = activeUpdate?.payload as
+  const activePayload = matchingUpdate?.payload as
     | { strategy: BranchUpdateStrategy; expectedHeadSha: string }
     | undefined;
   const branchHasConflicts =
     hasBranchConflicts(selected?.details?.readiness.reason) ||
-    activeUpdate?.status === branchUpdateWaitingStatus;
-  const branchAction = selected ? (
-    <ReviewBranchAction
-      projectId={projectId}
-      review={selected}
-      provider={project.provider}
-      ownerId={user.id}
-      canWrite={project.role !== "reader"}
-      activeStrategy={activePayload?.strategy}
-      activeHeadSha={activePayload?.expectedHeadSha}
-      hasPendingChanges={Boolean(pendingChanges?.paths.length)}
-      waitingForResolution={activeUpdate?.status === branchUpdateWaitingStatus}
-      actionOnly={!branchHasConflicts}
-    />
-  ) : null;
+    matchingUpdate?.status === branchUpdateWaitingStatus;
+  const branchAction =
+    selected && !anotherUpdate ? (
+      <ReviewBranchAction
+        projectId={projectId}
+        defaultBranch={project.defaultBranch}
+        review={selected}
+        provider={project.provider}
+        ownerId={user.id}
+        canWrite={project.role !== "reader"}
+        activeStrategy={activePayload?.strategy}
+        activeHeadSha={activePayload?.expectedHeadSha}
+        hasPendingChanges={Boolean(pendingChanges?.paths.length)}
+        waitingForResolution={matchingUpdate?.status === branchUpdateWaitingStatus}
+        actionOnly={!branchHasConflicts}
+      />
+    ) : null;
   const providerName = project.provider === "gitlab" ? "GitLab" : "GitHub";
   const previewUrl = selected
     ? externalPreviewUrl(process.env.PUSHDOCS_PREVIEW_URL, selected.external_id)
@@ -116,15 +129,22 @@ export default async function ReviewsPage({
         projectId={projectId}
         defaultBranch={project.defaultBranch}
         reviewLabel={reviewLabel}
-        reviewBranches={reviews
-          .filter((review) => review.details?.source?.isFork !== true)
-          .map((review) => review.source_branch)}
+        branchReviews={allReviews.map((review) => ({
+          external_id: review.external_id,
+          source_branch: review.source_branch,
+          target_branch: review.target_branch,
+          state: review.state,
+          title: review.title,
+          provider_url: review.provider_url,
+          source_branch_is_local: review.source_branch_is_local,
+          details: review.details ? { source: review.details.source } : null,
+        }))}
       />
       {reviews.length === 0 ? (
         <section className="empty-state">
           <GitPullRequest aria-hidden />
           <h2>Нет открытых {reviewLabel}</h2>
-          <p>После создания {reviewLabel} здесь появятся его состояние и результаты проверок.</p>
+          <p>Здесь отображаются открытые {reviewLabel} проекта и результаты их проверок.</p>
         </section>
       ) : (
         <div className="reviews-layout">
@@ -151,6 +171,9 @@ export default async function ReviewsPage({
                     </small>
                     <span className="review-list-statuses">
                       <ReviewReadiness details={review.details} showAction />
+                      {reviewsWithCiFailures.has(review.id) ? (
+                        <Status tone="danger">Ошибка CI</Status>
+                      ) : null}
                       {review.details?.source?.isFork === true ? (
                         <Status tone="neutral">Недоступно</Status>
                       ) : null}
@@ -178,6 +201,7 @@ export default async function ReviewsPage({
                   branch={selected.source_branch}
                   defaultBranch={project.defaultBranch}
                   isFork={selected.details?.source?.isFork}
+                  showCurrent={anotherUpdate}
                 />
 
                 <div className="review-primary-actions">

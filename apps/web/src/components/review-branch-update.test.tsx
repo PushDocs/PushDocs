@@ -9,12 +9,19 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest";
 import { resolvedBranchUpdatePolicy } from "../../../../tests/fixtures/branch-update-policy";
 
-const mocks = vi.hoisted(() => ({ start: vi.fn(), status: vi.fn(), refresh: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  start: vi.fn(),
+  status: vi.fn(),
+  refresh: vi.fn(),
+  push: vi.fn(),
+}));
 vi.mock("@/app/actions", () => ({
   startGitOperationAction: mocks.start,
   gitOperationStatusAction: mocks.status,
 }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mocks.refresh }) }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: mocks.refresh, push: mocks.push }),
+}));
 vi.mock("@/app/conflict-actions", () => ({
   prepareConflictResolutionAction: vi.fn(),
   inspectReviewConflictsAction: vi.fn(),
@@ -50,6 +57,7 @@ function details(state: ChangeRequestDetails["readiness"]["state"], reason: stri
 function mount(
   reason = "need_rebase",
   overrides: Partial<Parameters<typeof ReviewBranchUpdate>[0]> = {},
+  strategy = reason === "need_rebase" ? BranchUpdateStrategy.Rebase : BranchUpdateStrategy.Merge,
 ) {
   const props = {
     projectId: "project",
@@ -64,10 +72,7 @@ function mount(
       provider_url: "https://git.example/review/42",
       details: {
         ...details("blocked", reason),
-        branchUpdatePolicy: resolvedBranchUpdatePolicy({
-          strategy:
-            reason === "need_rebase" ? BranchUpdateStrategy.Rebase : BranchUpdateStrategy.Merge,
-        }),
+        branchUpdatePolicy: resolvedBranchUpdatePolicy({ strategy }),
         source: { isFork: false, repositoryId: "main", branchUrl: null },
       },
     },
@@ -185,6 +190,40 @@ it("opens a paused update with a conflict notice without starting another operat
   expect(screen.queryByRole("button", { name: "Обновить ветку" })).toBeNull();
   expect(mocks.start).not.toHaveBeenCalled();
 });
+
+it.each(["needs_resolution", "done", "failed"])(
+  "starts a known rebase conflict in one click and handles %s without a second update action",
+  async (status) => {
+    mocks.start.mockResolvedValue("rebase-job");
+    mocks.status.mockResolvedValue({
+      status,
+      last_error: status === "failed" ? "Git failed" : null,
+    });
+    mount("conflict", {}, BranchUpdateStrategy.Rebase);
+    expect(screen.queryByRole("button", { name: "Обновить ветку" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Исправить конфликты" }));
+    await act(async () => {});
+    expect(mocks.start).toHaveBeenCalledExactlyOnceWith({
+      projectId: "project",
+      branch: "docs/fix #1",
+      updateReview: {
+        reviewId: "review",
+        expectedHeadSha: "sha",
+        expectedStrategy: BranchUpdateStrategy.Rebase,
+      },
+    });
+    if (status === "needs_resolution")
+      expect(mocks.push).toHaveBeenCalledExactlyOnceWith(
+        "/projects/project/changes?branch=docs%2Ffix+%231&resolve=review",
+      );
+    else {
+      expect(mocks.push).not.toHaveBeenCalled();
+      expect(screen.getByRole(status === "done" ? "status" : "alert").textContent).toContain(
+        status === "done" ? "Ветка обновлена." : "Не удалось обновить ветку",
+      );
+    }
+  },
+);
 
 it("keeps reader and fork mutations disabled", () => {
   const view = mount("need_rebase", { canWrite: false });

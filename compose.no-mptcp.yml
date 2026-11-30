@@ -1,0 +1,25 @@
+# Local override for Docker kernels built without MPTCP. Do not use on servers with MPTCP.
+# Keep !reset directly in each service: Compose 2.34 loses it through YAML aliases.
+services:
+  postgres:
+    sysctls: !reset []
+  migrate:
+    sysctls: !reset []
+  web:
+    sysctls: !reset []
+  worker:
+    sysctls: !reset []
+  preview:
+    sysctls: !reset []
+  vpn-gateway-1:
+    sysctls: !reset []
+  vpn-gateway-2:
+    sysctls: !reset []
+  vpn-gateway-3:
+    sysctls: !reset []
+  vpn-gateway-4:
+    sysctls: !reset []
+  realtime:
+    sysctls: !reset []
+  caddy:
+    sysctls: !reset []
