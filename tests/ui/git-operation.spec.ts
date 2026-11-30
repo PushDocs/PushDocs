@@ -248,7 +248,10 @@ for (const { reason, strategy } of [
     const action =
       reason === "conflict" && strategy === "merge"
         ? notice.getByRole("link", { name: "Исправить конфликты" })
-        : notice.getByRole("button", { name: "Обновить ветку" });
+        : notice.getByRole("button", {
+            name: reason === "conflict" ? "Исправить конфликты" : "Обновить ветку",
+            exact: true,
+          });
     if (reason === "conflict" && strategy === "merge")
       await expect(action).toHaveAttribute("href", /\/changes\?branch=docs%2F.*&resolve=review-7/);
     else await expect(action).toBeEnabled();
@@ -311,6 +314,7 @@ for (const reason of ["need_rebase", "conflict"]) {
     );
     await expect(page.locator(".branch-notice")).toHaveCount(reason === "conflict" ? 1 : 0);
     await expect(page.getByRole("button", { name: "Обновить ветку", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Исправить конфликты" })).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Исправить конфликты" })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
       await page.evaluate(() => window.innerWidth),
@@ -320,7 +324,12 @@ for (const reason of ["need_rebase", "conflict"]) {
     await page.goto(url);
     await expect(page.locator(".branch-notice")).toHaveCount(reason === "conflict" ? 1 : 0);
     await expect(page.getByRole("heading", { name: "Сохраните текущие правки" })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "Обновить ветку", exact: true })).toBeEnabled();
+    await expect(
+      page.getByRole("button", {
+        name: reason === "conflict" ? "Исправить конфликты" : "Обновить ветку",
+        exact: true,
+      }),
+    ).toBeEnabled();
   });
 }
 
