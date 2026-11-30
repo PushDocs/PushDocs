@@ -40,9 +40,9 @@ it.each([
   mocks.status.mockResolvedValue({ error });
   const observer = new BranchCreationObserver();
   const onJob = vi.fn();
-  await expect(observer.wait("project", "job", onJob, vi.fn())).rejects.toBeInstanceOf(
-    BranchCreationReadError,
-  );
+  await expect(observer.wait("project", "job", onJob, vi.fn())).rejects.toMatchObject({
+    code: error,
+  });
   await vi.advanceTimersByTimeAsync(60_000);
   expect(mocks.status).toHaveBeenCalledOnce();
   expect(onJob).not.toHaveBeenCalled();

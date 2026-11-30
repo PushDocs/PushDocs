@@ -1,5 +1,7 @@
+import { BranchUpdateStrategy } from "@pushdocs/contracts";
 import { AccessDeniedError } from "@pushdocs/domain";
 import { beforeEach, expect, it, vi } from "vitest";
+import { resolvedBranchUpdatePolicy } from "../../../../../../../../tests/fixtures/branch-update-policy";
 
 const mocks = vi.hoisted(() => ({
   access: vi.fn(),
@@ -7,6 +9,8 @@ const mocks = vi.hoisted(() => ({
   provider: vi.fn(),
   branches: vi.fn(),
   ancestor: vi.fn(),
+  review: vi.fn(),
+  update: vi.fn(),
 }));
 vi.mock("server-only", () => ({}));
 vi.mock("@/lib/server", () => ({
@@ -14,6 +18,8 @@ vi.mock("@/lib/server", () => ({
   repository: () => ({
     requireProjectAccess: mocks.access,
     getProjectSyncTarget: mocks.target,
+    findOpenChangeRequestByBranch: mocks.review,
+    getActiveReviewBranchUpdate: mocks.update,
   }),
 }));
 vi.mock("@/lib/provider", () => ({ providerForConnection: mocks.provider }));
@@ -25,6 +31,8 @@ const request = (branch = "docs/task") =>
   GET(new Request(`https://cms.test/api?${new URLSearchParams({ branch })}`), context);
 
 beforeEach(() => {
+  mocks.review.mockReset();
+  mocks.update.mockReset();
   mocks.access.mockResolvedValue({ role: "reader" });
   mocks.target.mockResolvedValue({
     provider_repository_id: "42",
@@ -46,11 +54,89 @@ it("reads the live SHA for readers without returning credentials or caching it",
     defaultBranch: "stable",
     defaultHeadSha: "base-head",
     includesDefaultBranch: true,
+    conflictReference: null,
+    updateInProgress: false,
   });
   expect(response.headers.get("Cache-Control")).toBe("private, no-store");
   expect(mocks.access).toHaveBeenCalledWith("user", "project", "project:read");
   expect(mocks.branches).toHaveBeenCalledWith("42");
   expect(mocks.ancestor).toHaveBeenCalledWith("42", "base-head", "live-head");
+});
+
+it.each([BranchUpdateStrategy.Merge, BranchUpdateStrategy.Rebase])(
+  "exposes direct resolution for an unpaused %s conflict only when its strategy permits it",
+  async (strategy) => {
+    mocks.review.mockResolvedValue({
+      id: "review",
+      external_id: "42",
+      source_branch: "docs/task",
+      target_branch: "release",
+      details: {
+        source: { isFork: false },
+        readiness: { state: "blocked", reason: "conflict" },
+        branchUpdatePolicy: resolvedBranchUpdatePolicy({ strategy }),
+      },
+    });
+    expect(await (await request()).json()).toMatchObject({
+      conflictReference: strategy === BranchUpdateStrategy.Merge ? "review" : null,
+      updateInProgress: false,
+    });
+  },
+);
+
+it.each(["branch-only", "matching-review", "other-target", "closed-review"])(
+  "keeps a paused %s update bound to its actual operation",
+  async (kind) => {
+    const operationId = "00000000-0000-4000-8000-000000000001";
+    if (kind !== "closed-review")
+      mocks.review.mockResolvedValue({
+        id: "review",
+        external_id: "42",
+        source_branch: "docs/task",
+        target_branch: kind === "other-target" ? "release" : "stable",
+        details: { source: { isFork: false } },
+      });
+    mocks.update.mockResolvedValue({
+      id: operationId,
+      status: "needs_resolution",
+      payload: {
+        branch: "docs/task",
+        sourceBranch: "stable",
+        ...(kind === "branch-only"
+          ? { branchOnly: true }
+          : { reviewId: "review", externalReviewId: "42" }),
+      },
+    });
+    expect(await (await request()).json()).toMatchObject({
+      conflictReference:
+        kind === "branch-only"
+          ? `branch-update:${operationId}`
+          : kind === "matching-review"
+            ? "review"
+            : null,
+      updateInProgress: true,
+    });
+  },
+);
+
+it("does not expose conflict editing for a fork or start another update while one is running", async () => {
+  mocks.review.mockResolvedValue({
+    id: "fork-review",
+    details: {
+      source: { isFork: true },
+      readiness: { state: "blocked", reason: "conflict" },
+      branchUpdatePolicy: resolvedBranchUpdatePolicy({ strategy: BranchUpdateStrategy.Merge }),
+    },
+  });
+  expect(await (await request()).json()).toMatchObject({
+    conflictReference: null,
+    updateInProgress: false,
+  });
+  mocks.update.mockResolvedValue({ id: "update", status: "running", payload: {} });
+  expect(await (await request()).json()).toMatchObject({
+    conflictReference: null,
+    updateInProgress: true,
+  });
 });
 
 it("reports unknown freshness for a deleted branch", async () => {

@@ -16,6 +16,7 @@ import {
 } from "./conflict-inspection";
 import {
   branchConflictLabels,
+  branchUpdateCancelLabels,
   pendingBranchChangesLabels,
   rebaseCancelLabels,
 } from "./git-operation-labels";
@@ -233,6 +234,7 @@ export function BranchConflictNotice({
   pendingChangesHref,
   actionOnly = false,
   disableReadOnlyAction = false,
+  showResolveAction = true,
 }: ConflictReviewProps & {
   currentBranch: string;
   hasPendingChanges: boolean;
@@ -240,6 +242,7 @@ export function BranchConflictNotice({
   pendingChangesHref?: string;
   actionOnly?: boolean;
   disableReadOnlyAction?: boolean;
+  showResolveAction?: boolean;
 }) {
   const localChanges = useLocalDraftChanges(projectId, ownerId, branch, currentBranch);
   const pendingChanges = hasPendingChanges || localChanges;
@@ -262,7 +265,7 @@ export function BranchConflictNotice({
               {pendingBranchChangesLabels.action}
             </Link>
           ) : null
-        ) : (
+        ) : showResolveAction ? (
           <ConflictReviewAction
             projectId={projectId}
             reviewId={reviewId}
@@ -272,7 +275,7 @@ export function BranchConflictNotice({
             reviewLabel={reviewLabel}
             actionOnly={actionOnly || disableReadOnlyAction}
           />
-        )
+        ) : null
       }
     />
   );
@@ -475,7 +478,7 @@ function ConflictResolverContent(props: ConflictReviewProps & { defaultBranch: s
                     type="button"
                     onClick={() => void cancelRebase()}
                   >
-                    {snapshot.rebase ? rebaseCancelLabels.idle : "Отменить обновление"}
+                    {snapshot.rebase ? rebaseCancelLabels.idle : branchUpdateCancelLabels.idle}
                   </button>
                 ) : null}
               </div>

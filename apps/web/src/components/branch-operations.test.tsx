@@ -6,11 +6,14 @@ const mocks = vi.hoisted(() => ({
   start: vi.fn(),
   status: vi.fn(),
   refresh: vi.fn(),
+  push: vi.fn(),
   freshness: vi.fn(),
   check: vi.fn(),
 }));
 vi.mock("./use-branch-freshness", () => ({ useBranchFreshness: mocks.freshness }));
-vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mocks.refresh }) }));
+vi.mock("next/navigation", () => ({
+  useRouter: () => ({ refresh: mocks.refresh, push: mocks.push }),
+}));
 vi.mock("@/app/actions", () => ({
   startGitOperationAction: mocks.start,
   gitOperationStatusAction: mocks.status,
@@ -68,6 +71,72 @@ it("shows only the update needed from stable when imported files are current", (
   expect(screen.getByText("Обновить ветку…")).toBeTruthy();
   expect(screen.queryByRole("status")).toBeNull();
 });
+
+it.each(["review", "branch-update:operation"])(
+  "opens conflict resolution %s instead of offering a new branch update",
+  async (reference) => {
+    mocks.freshness.mockReturnValue({
+      filesCurrent: true,
+      includesDefaultBranch: false,
+      conflictReference: reference,
+      updateInProgress: reference.startsWith("branch-update:"),
+      refresh: mocks.check,
+    });
+    const { props } = mount();
+    expect(screen.queryByText("Обновить ветку…")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Исправить конфликты" }));
+    await act(async () => {});
+    expect(props.beforeStart).toHaveBeenCalledOnce();
+    expect(mocks.push).toHaveBeenCalledWith(
+      `/projects/project/changes?branch=docs%2Ftask&resolve=${encodeURIComponent(reference)}`,
+    );
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
+
+it("opens pending changes before conflicts and retains a running operation instead of starting another", async () => {
+  mocks.freshness.mockReturnValue({
+    filesCurrent: true,
+    includesDefaultBranch: false,
+    conflictReference: "review",
+    updateInProgress: true,
+    refresh: mocks.check,
+  });
+  const { props, rerender } = mount({ hasPendingChanges: true });
+  expect(screen.queryByRole("button", { name: "Исправить конфликты" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Открыть правки" }));
+  await act(async () => {});
+  expect(mocks.push).toHaveBeenCalledWith("/projects/project/changes?branch=docs%2Ftask");
+  mocks.freshness.mockReturnValue({
+    filesCurrent: false,
+    includesDefaultBranch: false,
+    conflictReference: null,
+    updateInProgress: true,
+    refresh: mocks.check,
+  });
+  rerender(<BranchOperations {...props} hasPendingChanges={false} />);
+  expect(screen.queryByRole("button", { name: "Обновить файлы" })).toBeNull();
+  expect(screen.queryByText("Обновить ветку…")).toBeNull();
+  expect(screen.getByRole("button", { name: "Открыть изменения" })).toBeTruthy();
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
+it.each(["saving", "permissions"])(
+  "does not navigate into conflict editing when blocked by %s",
+  async (reason) => {
+    mocks.freshness.mockReturnValue({
+      filesCurrent: true,
+      includesDefaultBranch: false,
+      conflictReference: "review",
+      refresh: mocks.check,
+    });
+    mount({ canMerge: reason !== "permissions", beforeStart: vi.fn().mockResolvedValue(false) });
+    fireEvent.click(screen.getByRole("button", { name: "Исправить конфликты" }));
+    await act(async () => {});
+    expect(mocks.push).not.toHaveBeenCalled();
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
 
 it("uses an icon to check unknown freshness without starting a Git operation", () => {
   mocks.freshness.mockReturnValue({
@@ -155,6 +224,7 @@ it("refreshes the existing sidebar and Changes notice when an update pauses on c
   await act(async () => {});
   expect(props.onComplete).toHaveBeenCalledOnce();
   expect(mocks.refresh).toHaveBeenCalledOnce();
+  expect(mocks.check).toHaveBeenCalledOnce();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByText("Ветка docs/task обновлена из stable")).toBeNull();
 });

@@ -52,6 +52,18 @@ export function ChangeReview({
       for (const file of Object.values(history.working)) merged.set(file.path, file);
     return [...merged.values()];
   }, [serverFiles, currentSession, history]);
+  const revertedPaths = new Set(
+    currentSession && history
+      ? files
+          .filter(
+            (file) =>
+              !file.binary &&
+              file.before === file.after &&
+              history.entries.some((entry) => entry.path === file.path),
+          )
+          .map((file) => file.path)
+      : [],
+  );
   const groups = useMemo(() => groupChangedFiles(files), [files]);
   const [selectedPath, setSelectedPath] = useState(() => initialPath ?? groups[0]?.files[0]?.path);
   const [query, setQuery] = useState(initialQuery);
@@ -109,6 +121,7 @@ export function ChangeReview({
           <ChangeFileList
             key={query}
             groups={filteredGroups}
+            revertedPaths={revertedPaths}
             selectedPath={file?.path}
             onSelect={setSelectedPath}
           />

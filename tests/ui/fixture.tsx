@@ -285,6 +285,7 @@ function App() {
     const branchAction = (
       <ReviewBranchAction
         projectId="project"
+        defaultBranch="stable"
         ownerId="user"
         provider="gitlab"
         canWrite

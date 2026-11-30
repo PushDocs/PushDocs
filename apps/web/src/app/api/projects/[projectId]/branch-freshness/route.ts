@@ -1,4 +1,12 @@
+import {
+  BranchUpdateStrategy,
+  branchUpdateConflictReference,
+  branchUpdateStrategy,
+  branchUpdateWaitingStatus,
+  hasBranchConflicts,
+} from "@pushdocs/contracts";
 import type { BranchFreshness } from "@/lib/branch-freshness";
+import { branchUpdateMatchesReview } from "@/lib/branch-review";
 import { providerForConnection } from "@/lib/provider";
 import { repository, requireUser } from "@/lib/server";
 import { apiError } from "@/lib/workbench";
@@ -14,7 +22,11 @@ export async function GET(request: Request, context: { params: Promise<{ project
     const target = await store.getProjectSyncTarget(projectId);
     if (!target) throw new Error("Подключение проекта недоступно");
     const provider = await providerForConnection(target);
-    const branches = await provider.listBranches(target.provider_repository_id);
+    const [branches, review, activeUpdate] = await Promise.all([
+      provider.listBranches(target.provider_repository_id),
+      store.findOpenChangeRequestByBranch(projectId, branch),
+      store.getActiveReviewBranchUpdate(projectId, branch),
+    ]);
     const remoteSha = branches.find((item) => item.name === branch)?.sha ?? null;
     const defaultHeadSha =
       branches.find((item) => item.name === target.default_branch)?.sha ?? null;
@@ -26,12 +38,28 @@ export async function GET(request: Request, context: { params: Promise<{ project
           .isAncestor(target.provider_repository_id, defaultHeadSha, remoteSha)
           .catch(() => null);
     }
+    const payload = activeUpdate?.payload as { reviewId?: string } | undefined;
+    const localReview = review?.details?.source?.isFork === false ? review : undefined;
+    let conflictReference: string | null = null;
+    if (activeUpdate?.status === branchUpdateWaitingStatus) {
+      if (!payload?.reviewId) conflictReference = branchUpdateConflictReference(activeUpdate.id);
+      else if (localReview && branchUpdateMatchesReview(activeUpdate.payload, localReview))
+        conflictReference = localReview.id;
+    } else if (
+      !activeUpdate &&
+      localReview &&
+      hasBranchConflicts(localReview.details?.readiness.reason) &&
+      branchUpdateStrategy(localReview.details) === BranchUpdateStrategy.Merge
+    )
+      conflictReference = localReview.id;
     return Response.json(
       {
         remoteSha,
         defaultBranch: target.default_branch,
         defaultHeadSha,
         includesDefaultBranch,
+        conflictReference,
+        updateInProgress: Boolean(activeUpdate),
       } satisfies BranchFreshness,
       { headers: { "Cache-Control": "private, no-store" } },
     );

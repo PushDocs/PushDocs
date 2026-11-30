@@ -24,6 +24,7 @@ export const branchUpdateLabels = {
     "Обновление пока недоступно. Обновите страницу или обратитесь к администратору проекта.",
   reader: "Обновить ветку может редактор проекта",
   unavailableBranch: "Обновление этой ветки недоступно. Обратитесь к администратору проекта.",
+  recovery: "Открыть изменения",
 } as const;
 
 export const branchConflictLabels = {
@@ -37,6 +38,12 @@ export const rebaseCancelLabels = {
   idle: "Отменить rebase",
   busy: "Отменяем rebase…",
   error: "Не удалось отменить rebase.",
+} as const;
+
+export const branchUpdateCancelLabels = {
+  idle: "Отменить обновление",
+  busy: "Отменяем обновление…",
+  error: "Не удалось отменить обновление.",
 } as const;
 
 export const pendingBranchChangesLabels = {

@@ -223,6 +223,34 @@ function restore(restoreToken: string, overrides: Record<string, unknown> = {}) 
   );
 }
 
+it.each(["\n", "\r\n"])(
+  "saves and restores a partial EOF rollback with %j line endings",
+  async (ending) => {
+    const prior = `edited${ending}new`;
+    const rolledBack = `old${ending}new`;
+    mocks.file.mockResolvedValue({ baseContentKnown: true, baseContent: "old", content: prior });
+    mocks.stage.mockResolvedValue({ revision: 8 });
+    const response = await request("docs/a.md", "https://cms.test", [0, 1]);
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result.content).toBe(rolledBack);
+    expect(mocks.stage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ files: [{ path: "docs/a.md", content: rolledBack }] }),
+    );
+    mocks.state.mockResolvedValue({
+      branch: { head_commit_sha: "head" },
+      changeSet: { id: "set", revision: 8, status: "open" },
+    });
+    mocks.file.mockResolvedValue({ content: rolledBack, status: "modify" });
+    const restored = await restore(result.undoToken, { expectedRevision: 8, restoreBlocks: [0] });
+    expect(restored.status).toBe(200);
+    expect((await restored.json()).content).toBe(prior);
+    expect(mocks.stage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ files: [{ path: "docs/a.md", content: prior }] }),
+    );
+  },
+);
+
 it("saves and restores the middle replacement without moving adjacent lines", async () => {
   mocks.file.mockResolvedValue({
     baseContentKnown: true,

@@ -96,6 +96,12 @@ describe("text diff", () => {
   );
 
   it.each([
+    ["old", "edited\nnew", [0, 1], "old\nnew"],
+    ["old", "edited\r\nnew", [0, 1], "old\r\nnew"],
+    ["old", "edited", [0], "old\nedited"],
+    ["old\nextra", "edited", [1], "edited\nextra"],
+    ["old\r\nextra", "edited", [1], "edited\r\nextra"],
+    ["start\r\nold", "start\r\nedited\nnew", [1, 2], "start\r\nold\nnew"],
     ["", "new\nfile", [0, 1], ""],
     ["deleted\r\nfile", "", [0], "deleted\r\n"],
     ["old\n", "new\n", [0, 1], "old\n"],

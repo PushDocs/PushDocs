@@ -39,6 +39,7 @@ export function ReviewBranchUpdate({
   pendingChangesHref,
   actionOnly = false,
   disableReadOnlyAction = false,
+  showResolveAction = true,
 }: {
   projectId: string;
   ownerId: string;
@@ -51,6 +52,7 @@ export function ReviewBranchUpdate({
   pendingChangesHref?: string;
   actionOnly?: boolean;
   disableReadOnlyAction?: boolean;
+  showResolveAction?: boolean;
   review: {
     id: string;
     head_sha?: string | null;
@@ -133,6 +135,7 @@ export function ReviewBranchUpdate({
         pendingChangesHref={pendingChangesHref}
         actionOnly={actionOnly}
         disableReadOnlyAction={disableReadOnlyAction}
+        showResolveAction={showResolveAction}
       />
     );
   return (

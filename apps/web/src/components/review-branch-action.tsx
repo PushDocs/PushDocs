@@ -1,3 +1,5 @@
+"use client";
+
 import {
   BranchUpdateStrategy,
   branchUpdateStrategy,
@@ -7,10 +9,16 @@ import {
 import type { ComponentProps } from "react";
 import { projectChangesHref } from "@/lib/project-paths";
 import { BranchConflictNotice } from "./branch-conflicts";
+import { useProjectBranch } from "./project-context";
 import { ReviewBranchUpdate } from "./review-branch-update";
 
-export function ReviewBranchAction(props: ComponentProps<typeof ReviewBranchUpdate>) {
+export function ReviewBranchAction({
+  defaultBranch,
+  ...props
+}: ComponentProps<typeof ReviewBranchUpdate> & { defaultBranch: string }) {
   const { review, activeStrategy, waitingForResolution = false } = props;
+  const currentBranch = useProjectBranch(props.projectId, defaultBranch);
+  const showResolveAction = currentBranch === review.source_branch;
   const conflicts = waitingForResolution || hasBranchConflicts(review.details?.readiness.reason);
   if (!conflicts && !needsBranchUpdate(review.details) && !activeStrategy) return null;
   const pendingChangesHref = projectChangesHref(props.projectId, review.source_branch);
@@ -36,6 +44,7 @@ export function ReviewBranchAction(props: ComponentProps<typeof ReviewBranchUpda
         noticeLabel={noticeLabel}
         actionOnly={props.actionOnly ?? true}
         disableReadOnlyAction
+        showResolveAction={showResolveAction}
       />
     );
   return (
@@ -45,6 +54,7 @@ export function ReviewBranchAction(props: ComponentProps<typeof ReviewBranchUpda
       noticeLabel={noticeLabel}
       actionOnly={props.actionOnly ?? true}
       disableReadOnlyAction
+      showResolveAction={showResolveAction}
     />
   );
 }

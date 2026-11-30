@@ -2,7 +2,7 @@
 
 import { domainEvents } from "@pushdocs/contracts";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { BranchFreshness } from "@/lib/branch-freshness";
+import { type BranchFreshness, branchFreshnessHref } from "@/lib/branch-freshness";
 import { realtimeEvents } from "@/lib/realtime-events";
 
 export function useBranchFreshness({
@@ -20,7 +20,7 @@ export function useBranchFreshness({
   defaultBranch?: string;
   enabled?: boolean;
 }) {
-  const scope = JSON.stringify([projectId, branch, headSha, remoteHeadSha, defaultBranch]);
+  const scope = JSON.stringify([projectId, branch, headSha, remoteHeadSha, defaultBranch, enabled]);
   const activeScope = useRef(scope);
   activeScope.current = scope;
   const controller = useRef<AbortController | null>(null);
@@ -30,17 +30,17 @@ export function useBranchFreshness({
     data: BranchFreshness | null;
   }>();
   const refresh = useCallback(async () => {
-    if (!enabled || !headSha) return;
+    if (!enabled || !headSha || activeScope.current !== scope) return;
     controller.current?.abort();
     const request = new AbortController();
     controller.current = request;
     setSnapshot({ scope, checking: true, data: null });
     let data: BranchFreshness | null = null;
     try {
-      const response = await fetch(
-        `/api/projects/${projectId}/branch-freshness?${new URLSearchParams({ branch })}`,
-        { cache: "no-store", signal: request.signal },
-      );
+      const response = await fetch(branchFreshnessHref(projectId, branch), {
+        cache: "no-store",
+        signal: request.signal,
+      });
       if (response.ok) data = await response.json();
     } catch {
       // Unknown freshness exposes a check action, never a claim that the branch is current.
@@ -82,6 +82,8 @@ export function useBranchFreshness({
         : null,
     defaultBranch: data?.defaultBranch ?? defaultBranch,
     checking: current?.checking ?? false,
+    conflictReference: data?.conflictReference ?? null,
+    updateInProgress: data?.updateInProgress ?? false,
     refresh,
   };
 }

@@ -1,5 +1,6 @@
 "use client";
 
+import { BranchUpdateStrategy } from "@pushdocs/contracts";
 import { LoaderCircle } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -8,15 +9,20 @@ import { cancelRebaseUpdateAction } from "@/app/conflict-actions";
 import { projectChangesHref } from "@/lib/project-paths";
 import { BranchNotice } from "./branch-notice";
 import { conflictInspectionStore } from "./conflict-inspection";
-import { branchConflictLabels, rebaseCancelLabels } from "./git-operation-labels";
+import {
+  branchConflictLabels,
+  branchUpdateCancelLabels,
+  rebaseCancelLabels,
+} from "./git-operation-labels";
 import { GitOperationKind, gitOperationKey, gitOperationStore } from "./git-operation-store";
 
-export function PausedRebaseNotice({
+export function PausedBranchUpdateNotice({
   projectId,
   reviewId,
   branch,
   operationId,
   conflictId,
+  strategy,
   canResolve,
   canWrite,
 }: {
@@ -25,10 +31,14 @@ export function PausedRebaseNotice({
   branch: string;
   operationId: string;
   conflictId: string;
+  strategy: BranchUpdateStrategy;
   canResolve: boolean;
   canWrite: boolean;
 }) {
   const router = useRouter();
+  const isRebase = strategy === BranchUpdateStrategy.Rebase;
+  const label = isRebase ? "Приостановленный rebase" : "Приостановленное обновление";
+  const cancelLabels = isRebase ? rebaseCancelLabels : branchUpdateCancelLabels;
   const [error, cancel, pending] = useActionState(async () => {
     if (!canWrite) return "";
     try {
@@ -40,14 +50,20 @@ export function PausedRebaseNotice({
       router.refresh();
       return "";
     } catch (error) {
-      return error instanceof Error ? error.message : rebaseCancelLabels.error;
+      return error instanceof Error ? error.message : cancelLabels.error;
     }
   }, "");
 
   return (
     <BranchNotice
-      label="Приостановленный rebase"
-      title={canResolve ? branchConflictLabels.title : "Rebase приостановлен"}
+      label={label}
+      title={
+        canResolve
+          ? branchConflictLabels.title
+          : isRebase
+            ? "Rebase приостановлен"
+            : "Обновление приостановлено"
+      }
       action={
         <>
           {canResolve && canWrite && !pending ? (
@@ -66,7 +82,7 @@ export function PausedRebaseNotice({
               aria-busy={pending}
             >
               {pending ? <LoaderCircle className="spin" aria-hidden size={15} /> : null}
-              {pending ? rebaseCancelLabels.busy : rebaseCancelLabels.idle}
+              {pending ? cancelLabels.busy : cancelLabels.idle}
             </button>
           </form>
         </>
@@ -75,7 +91,11 @@ export function PausedRebaseNotice({
         error ? (
           <p role="alert">{error}</p>
         ) : !canResolve ? (
-          <p>Отмените rebase, чтобы продолжить работу с веткой.</p>
+          <p>
+            {isRebase
+              ? "Отмените rebase, чтобы продолжить работу с веткой."
+              : "PR / MR закрыт или недоступен. Отмените обновление, чтобы продолжить работу с веткой."}
+          </p>
         ) : undefined
       }
     />

@@ -64,6 +64,7 @@ const mocks = vi.hoisted(() => {
     refresh: vi.fn(),
     inspectConflicts: vi.fn(),
     checks: vi.fn().mockResolvedValue([]),
+    failedCheckReviewIds: vi.fn().mockResolvedValue([]),
     project: vi.fn().mockResolvedValue({
       id: "project",
       provider: "gitlab",
@@ -83,6 +84,7 @@ vi.mock("@/lib/server", () => ({
     getProjectForUser: mocks.project,
     listChangeRequests: mocks.listReviews,
     listChecks: mocks.checks,
+    listFailedCheckChangeRequestIds: mocks.failedCheckReviewIds,
     getActiveReviewBranchUpdate: mocks.activeUpdate,
     getBranchConflictBlockers: mocks.blockers,
   }),
@@ -102,6 +104,7 @@ vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mocks.refresh }
 
 import { draftKey, writeDraft } from "@/components/draft-storage";
 import { gitOperationStore } from "@/components/git-operation-store";
+import { rememberProjectBranch } from "@/components/project-context";
 import ReviewsPage from "./page";
 
 afterEach(() => {
@@ -111,6 +114,7 @@ afterEach(() => {
   sessionStorage.clear();
   vi.unstubAllEnvs();
   mocks.checks.mockReset().mockResolvedValue([]);
+  mocks.failedCheckReviewIds.mockReset().mockResolvedValue([]);
   mocks.blockers.mockReset().mockResolvedValue({ paths: [], busy: false });
   mocks.start.mockReset();
   mocks.status.mockReset();
@@ -200,6 +204,7 @@ it("provides an explicit branch switch for readers too", async () => {
 it.each(["need_rebase", "behind", "conflict", "dirty"])(
   "places the branch action beside the provider link for its %s blocker",
   async (reason) => {
+    sessionStorage.setItem("pushdocs:branch:project", "docs/fix #1");
     mocks.listReviews.mockResolvedValueOnce([
       mocks.reviews[0],
       {
@@ -261,7 +266,16 @@ it.each([
   { status: "running", title: "Обновить ветку" },
   { status: "needs_resolution", title: "Исправить конфликты" },
 ])("shows the next editor action for an unfinished $status update", async ({ status, title }) => {
-  mocks.activeUpdate.mockResolvedValueOnce({ status, payload: { strategy: "rebase" } });
+  sessionStorage.setItem("pushdocs:branch:project", "docs/fix #1");
+  mocks.activeUpdate.mockResolvedValueOnce({
+    status,
+    payload: {
+      strategy: "rebase",
+      branch: "docs/fix #1",
+      sourceBranch: "stable",
+      externalReviewId: "42",
+    },
+  });
   render(
     await ReviewsPage({
       params: Promise.resolve({ projectId: "project" }),
@@ -280,6 +294,103 @@ it.each([
       : notice.getByRole("button", { name: "Обновить ветку" }),
   ).toBeTruthy();
 });
+
+it.each([
+  { strategy: BranchUpdateStrategy.Merge, paused: false },
+  { strategy: BranchUpdateStrategy.Merge, paused: true },
+  { strategy: BranchUpdateStrategy.Rebase, paused: true },
+])(
+  "prioritizes switching over $strategy conflict resolution (paused: $paused)",
+  async ({ strategy, paused }) => {
+    mocks.listReviews.mockResolvedValueOnce([
+      {
+        ...mocks.reviews[1],
+        details: {
+          ...mocks.reviews[1]?.details,
+          readiness: { state: "blocked", reason: "conflict" },
+          branchUpdatePolicy: resolvedBranchUpdatePolicy({ strategy }),
+        },
+      },
+    ] as never);
+    if (paused)
+      mocks.activeUpdate.mockResolvedValueOnce({
+        status: "needs_resolution",
+        payload: {
+          branch: "docs/fix #1",
+          sourceBranch: "stable",
+          externalReviewId: "42",
+          strategy,
+          expectedHeadSha: "sha",
+        },
+      });
+    render(
+      await ReviewsPage({
+        params: Promise.resolve({ projectId: "project" }),
+        searchParams: Promise.resolve({ review: "selected" }),
+      }),
+    );
+    expect(screen.getByRole("link", { name: "Переключиться на ветку" })).toBeTruthy();
+    expect(screen.queryByRole("link", { name: "Исправить конфликты" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Исправить конфликты" })).toBeNull();
+    expect(
+      within(screen.getByRole("navigation", { name: "Список MR" })).getByText(
+        "Исправить конфликты",
+      ),
+    ).toBeTruthy();
+    await act(async () => rememberProjectBranch("project", "docs/fix #1"));
+    expect(screen.queryByRole("link", { name: "Переключиться на ветку" })).toBeNull();
+    expect(screen.getByRole("link", { name: "Исправить конфликты" })).toBeTruthy();
+    await act(async () => rememberProjectBranch("project", "stable"));
+    expect(screen.queryByRole("link", { name: "Исправить конфликты" })).toBeNull();
+    expect(mocks.inspectConflicts).not.toHaveBeenCalled();
+  },
+);
+
+it.each(["stable", "docs/fix #1"])(
+  "keeps conflict status and offers switching instead of resolving another target from %s",
+  async (currentBranch) => {
+    sessionStorage.setItem("pushdocs:branch:project", currentBranch);
+    mocks.listReviews.mockResolvedValueOnce([
+      {
+        ...mocks.reviews[1],
+        target_branch: "release",
+        details: {
+          ...mocks.reviews[1]?.details,
+          readiness: { state: "blocked", reason: "conflict" },
+          branchUpdatePolicy: resolvedBranchUpdatePolicy(),
+        },
+      },
+    ] as never);
+    mocks.activeUpdate.mockResolvedValueOnce({
+      status: "needs_resolution",
+      payload: {
+        branch: "docs/fix #1",
+        sourceBranch: "stable",
+        branchOnly: true,
+        strategy: "merge",
+        expectedHeadSha: "sha",
+      },
+    });
+    render(
+      await ReviewsPage({
+        params: Promise.resolve({ projectId: "project" }),
+        searchParams: Promise.resolve({ review: "selected" }),
+      }),
+    );
+    expect(screen.getByRole("link", { name: "Переключиться на ветку" }).getAttribute("href")).toBe(
+      "/projects/project/documents?branch=docs%2Ffix+%231",
+    );
+    expect(screen.queryByRole("link", { name: "Исправить конфликты" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Обновить ветку" })).toBeNull();
+    expect(
+      within(screen.getByRole("navigation", { name: "Список MR" })).getByText(
+        "Исправить конфликты",
+      ),
+    ).toBeTruthy();
+    expect(mocks.start).not.toHaveBeenCalled();
+    expect(mocks.inspectConflicts).not.toHaveBeenCalled();
+  },
+);
 
 async function renderUpdateReview(reason = "behind", strategy = BranchUpdateStrategy.Merge) {
   mocks.listReviews.mockResolvedValueOnce([
@@ -326,6 +437,7 @@ it("updates the selected MR's branch in place without changing the working branc
 });
 
 it("updates a conflicted rebase before offering to resolve its paused commit", async () => {
+  sessionStorage.setItem("pushdocs:branch:project", "docs/fix #1");
   mocks.start.mockResolvedValue("update");
   mocks.status.mockResolvedValue({ status: "needs_resolution" });
   const actions = await renderUpdateReview("conflict", BranchUpdateStrategy.Rebase);
@@ -342,26 +454,32 @@ it("updates a conflicted rebase before offering to resolve its paused commit", a
   expect(mocks.start).toHaveBeenCalledOnce();
 });
 
-it("opens saved changes instead of starting an update from the MR", async () => {
-  mocks.blockers.mockResolvedValueOnce({ paths: ["docs/a.md"], busy: false });
-  const notice = await renderUpdateReview();
-  expect(mocks.blockers).toHaveBeenCalledWith("project", "docs/fix #1");
-  expect(notice.getByRole("link", { name: "Открыть правки" }).getAttribute("href")).toBe(
-    "/projects/project/changes?branch=docs%2Ffix+%231",
-  );
-  expect(notice.queryByRole("button", { name: "Обновить ветку" })).toBeNull();
-  expect(mocks.start).not.toHaveBeenCalled();
-});
+it.each(["behind", "conflict"])(
+  "opens saved changes before the MR action for %s",
+  async (reason) => {
+    mocks.blockers.mockResolvedValueOnce({ paths: ["docs/a.md"], busy: false });
+    const notice = await renderUpdateReview(reason);
+    expect(mocks.blockers).toHaveBeenCalledWith("project", "docs/fix #1");
+    expect(notice.getByRole("link", { name: "Открыть правки" }).getAttribute("href")).toBe(
+      "/projects/project/changes?branch=docs%2Ffix+%231",
+    );
+    expect(notice.queryByRole("button", { name: "Обновить ветку" })).toBeNull();
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
 
-it("opens browser drafts instead of starting an update from the MR", async () => {
-  writeDraft(draftKey("project", "docs/fix #1", "docs/a.md", "user"), "Draft", "Base");
-  const notice = await renderUpdateReview();
-  expect(notice.getByRole("link", { name: "Открыть правки" }).getAttribute("href")).toBe(
-    "/projects/project/documents?branch=docs%2Ffix+%231",
-  );
-  expect(notice.queryByRole("button", { name: "Обновить ветку" })).toBeNull();
-  expect(mocks.start).not.toHaveBeenCalled();
-});
+it.each(["behind", "conflict"])(
+  "opens browser drafts before the MR action for %s",
+  async (reason) => {
+    writeDraft(draftKey("project", "docs/fix #1", "docs/a.md", "user"), "Draft", "Base");
+    const notice = await renderUpdateReview(reason);
+    expect(notice.getByRole("link", { name: "Открыть правки" }).getAttribute("href")).toBe(
+      "/projects/project/documents?branch=docs%2Ffix+%231",
+    );
+    expect(notice.queryByRole("button", { name: "Обновить ветку" })).toBeNull();
+    expect(mocks.start).not.toHaveBeenCalled();
+  },
+);
 
 it("disables updating from the MR for readers", async () => {
   mocks.project.mockResolvedValueOnce({
@@ -376,6 +494,7 @@ it("disables updating from the MR for readers", async () => {
 });
 
 it.each(["reader", "editor"])("respects conflict permissions for a %s", async (role) => {
+  sessionStorage.setItem("pushdocs:branch:project", "docs/fix #1");
   mocks.project.mockResolvedValueOnce({
     id: "project",
     provider: "gitlab",
@@ -702,11 +821,42 @@ it("shows readiness on every open review and keeps missing provider data unknown
   );
   const list = within(screen.getByRole("navigation", { name: "Список MR" }));
   expect(list.getAllByText("Готовность неизвестна")).toHaveLength(2);
+  expect(list.queryByText("Ошибка CI")).toBeNull();
   expect(screen.getByRole("region", { name: "Готовность к слиянию" }).textContent).toContain(
     "Готовность неизвестна",
   );
   expect(screen.queryByText("Готов к слиянию")).toBeNull();
 });
+
+it.each(["first", "selected"])(
+  "adds a red CI error tag to review %s independently of the selected review and merge readiness",
+  async (failedReviewId) => {
+    mocks.listReviews.mockResolvedValueOnce(
+      mocks.reviews.map((review) => ({
+        ...review,
+        details: {
+          ...mocks.reviews[0]?.details,
+          readiness: { state: "ready", reason: null },
+        },
+      })) as never,
+    );
+    mocks.failedCheckReviewIds.mockResolvedValueOnce([failedReviewId]);
+    render(
+      await ReviewsPage({
+        params: Promise.resolve({ projectId: "project" }),
+        searchParams: Promise.resolve({ review: "selected" }),
+      }),
+    );
+
+    const list = within(screen.getByRole("navigation", { name: "Список MR" }));
+    const tag = list.getByText("Ошибка CI");
+    expect(tag.classList.contains("pd-status--danger")).toBe(true);
+    expect(tag.closest("a")?.getAttribute("href")).toBe(`?review=${failedReviewId}`);
+    expect(list.getAllByText("Готов к слиянию")).toHaveLength(2);
+    expect(list.getAllByText("Ошибка CI")).toHaveLength(1);
+    expect(mocks.failedCheckReviewIds).toHaveBeenCalledWith("project");
+  },
+);
 
 it("does not import a fork branch into the main project's workspace", async () => {
   mocks.listReviews.mockResolvedValueOnce([

@@ -3,6 +3,44 @@ import { buildTextDiff, revertDiffLines } from "@/components/text-diff";
 import { applyRevertEdits, revertEdits, textEdits } from "./diff-revert-state";
 
 it.each([
+  ["old", "edited\nnew", [0, 1], "old\nnew"],
+  ["old", "edited\r\nnew", [0, 1], "old\r\nnew"],
+  ["old\nextra", "edited", [1], "edited\nextra"],
+  ["old\r\nextra", "edited", [1], "edited\r\nextra"],
+  ["old", "edited", [0], "old\nedited"],
+] as const)(
+  "undoes a partial rollback that introduces an internal line ending: %j",
+  (base, prior, ids, expected) => {
+    const diff = buildTextDiff(base, prior);
+    if (!diff) throw new Error("No diff");
+    const rolledBack = revertDiffLines(base, prior, [...ids]);
+    expect(rolledBack).toBe(expected);
+    expect(applyRevertEdits(rolledBack, rolledBack, true, revertEdits(diff.lines, [...ids]))).toBe(
+      prior,
+    );
+    const allIds = diff.lines.filter((line) => line.kind !== "context").map((line) => line.id);
+    expect(revertDiffLines(base, prior, allIds)).toBe(base);
+    expect(applyRevertEdits(base, base, true, revertEdits(diff.lines, allIds))).toBe(prior);
+  },
+);
+
+it.each(["\n", "\r\n"])(
+  "preserves a newer independent edit when undoing an EOF rollback with %j separators",
+  (ending) => {
+    const base = `original${ending}keep${ending}old`;
+    const prior = `changed${ending}keep${ending}edited${ending}new`;
+    const diff = buildTextDiff(base, prior);
+    if (!diff) throw new Error("No diff");
+    const rolledBack = revertDiffLines(base, prior, [3, 4]);
+    expect(rolledBack).toBe(`changed${ending}keep${ending}old${ending}new`);
+    const current = `newer${ending}keep${ending}old${ending}new`;
+    expect(applyRevertEdits(rolledBack, current, true, revertEdits(diff.lines, [3, 4]))).toBe(
+      `newer${ending}keep${ending}edited${ending}new`,
+    );
+  },
+);
+
+it.each([
   ["A\nB\nC\n", "D\nE\nF\n", "D\nB\nF\n", "A\nB\nF\n", "A\nE\nF\n"],
   ["A\r\nB\r\nC\r\n", "D\r\nE\r\nF\r\n", "D\r\nB\r\nF\r\n", "A\r\nB\r\nF\r\n", "A\r\nE\r\nF\r\n"],
   ["A\r\nB\nC", "D\r\nE\r\nF", "D\r\nB\nF", "A\r\nB\nF", "A\r\nE\r\nF"],

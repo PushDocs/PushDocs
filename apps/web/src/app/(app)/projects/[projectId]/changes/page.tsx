@@ -23,7 +23,7 @@ import { ChangeReview } from "@/components/change-review";
 import { CompletedReviewStatus } from "@/components/completed-review-status";
 import { DiffRevertEmptyState, DiffRevertHistory } from "@/components/diff-revert-history";
 import { GitOperation, SubmissionRefresh } from "@/components/git-operation";
-import { PausedRebaseNotice } from "@/components/paused-rebase-notice";
+import { PausedBranchUpdateNotice } from "@/components/paused-branch-update-notice";
 import { ProjectContext } from "@/components/project-context";
 import { ReviewBranchUpdate } from "@/components/review-branch-update";
 import { SubmitChanges } from "@/components/submit-changes";
@@ -177,9 +177,9 @@ export default async function ChangesPage({
           (item) => item.id === activePayload.reviewId,
         )
     : branchReview;
-  const pausedRebase =
+  const pausedConflict =
     activeUpdate?.status === branchUpdateWaitingStatus
-      ? activePayload?.conflictSnapshot?.rebase
+      ? (activePayload?.conflictSnapshot?.rebase ?? activePayload?.conflictSnapshot?.merge)
       : undefined;
   if (
     !activeUpdate &&
@@ -310,14 +310,15 @@ export default async function ChangesPage({
             ) : undefined
           }
         />
-      ) : pausedRebase && activeUpdate && activePayload?.reviewId ? (
-        <PausedRebaseNotice
-          key={`${activeUpdate.id}:${pausedRebase.conflictId}`}
+      ) : pausedConflict && activeUpdate && activePayload?.reviewId ? (
+        <PausedBranchUpdateNotice
+          key={`${activeUpdate.id}:${pausedConflict.conflictId}`}
           projectId={projectId}
           reviewId={activePayload.reviewId}
           branch={branch}
           operationId={activeUpdate.id}
-          conflictId={pausedRebase.conflictId}
+          conflictId={pausedConflict.conflictId}
+          strategy={activePayload.strategy}
           canResolve={review?.state === "open" && review.details?.source?.isFork === false}
           canWrite={project.role !== "reader"}
         />

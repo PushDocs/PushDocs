@@ -509,9 +509,13 @@ it("keeps recovery of a prepared update available after the MR closes", async ()
   expect(html).not.toContain('href="/projects/project/reviews?review=mr"');
 });
 
-it.each(["open", "closed", "merged", "missing"])(
-  "offers cancellation of the active paused rebase for a %s MR",
-  async (state) => {
+it.each(
+  ["merge", "rebase"].flatMap((strategy) =>
+    ["open", "closed", "merged", "missing"].map((state) => ({ strategy, state })),
+  ),
+)(
+  "offers cancellation of the active paused $strategy for a $state MR",
+  async ({ strategy, state }) => {
     repository.findOpenChangeRequestByBranch.mockResolvedValueOnce({
       id: "new-mr",
       source_branch: "fix",
@@ -519,13 +523,13 @@ it.each(["open", "closed", "merged", "missing"])(
       title: "Another MR on the same branch",
     });
     repository.getActiveReviewBranchUpdate.mockResolvedValueOnce({
-      id: "rebase-job",
+      id: "update-job",
       status: "needs_resolution",
       payload: {
         reviewId: "mr",
-        strategy: "rebase",
+        strategy,
         expectedHeadSha: "original-head",
-        conflictSnapshot: { rebase: { conflictId: "current-conflict" } },
+        conflictSnapshot: { [strategy]: { conflictId: "current-conflict" } },
       },
     });
     repository.listChangeRequests.mockResolvedValueOnce(
@@ -554,7 +558,7 @@ it.each(["open", "closed", "merged", "missing"])(
         searchParams: Promise.resolve({ branch: "fix" }),
       }),
     );
-    expect(html).toContain("Отменить rebase");
+    expect(html).toContain(strategy === "rebase" ? "Отменить rebase" : "Отменить обновление");
     expect(html.match(/class="branch-notice /g)).toHaveLength(1);
     expect(html).not.toContain("Создать MR");
     expect(html.includes("Исправить конфликты")).toBe(state === "open");

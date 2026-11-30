@@ -2,7 +2,7 @@ import { parseProjectConfig, safePath } from "@pushdocs/content";
 import { projectConfigPaths } from "@pushdocs/contracts";
 import { RevisionConflictError } from "@pushdocs/db";
 import { z } from "zod";
-import { buildTextDiff, revertDiffLines, textDiffLimits } from "@/components/text-diff";
+import { buildTextDiff, prepareDiffRevert, textDiffLimits } from "@/components/text-diff";
 import { applyRevertEdits, type RevertEdit, revertEdits } from "@/lib/diff-revert-state";
 import {
   createDiffRevertUndo,
@@ -103,11 +103,12 @@ export async function POST(request: Request, context: { params: Promise<{ projec
         const file = await store.getWorkingFile(projectId, input.branch, path);
         if (!file?.baseContentKnown)
           throw new Error("Исходная версия недоступна для построчного отката");
-        content = revertDiffLines(file.baseContent, file.content, input.lineIds);
-        reverted = content === file.baseContent;
         const comparison = buildTextDiff(file.baseContent, file.content);
         if (!comparison) throw new Error("Фрагменты изменений недоступны.");
-        undoBlocks = revertEdits(comparison.lines, input.lineIds);
+        const rollback = prepareDiffRevert(comparison.lines, input.lineIds);
+        content = rollback.content;
+        reverted = content === file.baseContent;
+        undoBlocks = rollback.edits;
         // Only the server can authorize restoring this exact prior state and path.
         undoToken = createDiffRevertUndo(scope, {
           changeSetId: changeSet.id,

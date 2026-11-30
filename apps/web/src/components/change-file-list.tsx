@@ -1,4 +1,5 @@
 "use client";
+import { Undo2 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ChangeFileGroup } from "./change-file-groups";
 import type { ReviewFile } from "./change-review";
@@ -8,13 +9,16 @@ const ROW_HEIGHT = 48;
 const GROUP_HEADER_HEIGHT = 40;
 const DEFAULT_VIEWPORT_HEIGHT = 480;
 const OVERSCAN = 6;
+const revertedFileLabel = "Изменения отменены. Можно вернуть правки.";
 
 export function ChangeFileList({
   groups,
+  revertedPaths,
   selectedPath,
   onSelect,
 }: {
   groups: ChangeFileGroup<ReviewFile>[];
+  revertedPaths?: ReadonlySet<string>;
   selectedPath?: string;
   onSelect: (path: string) => void;
 }) {
@@ -139,6 +143,7 @@ export function ChangeFileList({
                 const localIndex = group.start + offset;
                 const index = group.index + localIndex;
                 const separator = file.path.lastIndexOf("/");
+                const reverted = revertedPaths?.has(file.path);
                 const status =
                   file.operation === "add" ? "A" : file.operation === "delete" ? "D" : "M";
                 return (
@@ -150,11 +155,12 @@ export function ChangeFileList({
                     key={file.path}
                     tabIndex={-1}
                     aria-selected={file.path === selectedPath}
-                    aria-label={`${file.path} ${status}`}
+                    aria-label={`${file.path} ${reverted ? revertedFileLabel : status}`}
                     aria-posinset={index + 1}
                     aria-setsize={files.length}
                     title={file.path}
                     data-operation={file.operation}
+                    data-reverted={reverted || undefined}
                     style={{
                       top: GROUP_HEADER_HEIGHT + localIndex * ROW_HEIGHT,
                       height: ROW_HEIGHT,
@@ -171,14 +177,16 @@ export function ChangeFileList({
                     </span>
                     <b
                       title={
-                        file.operation === "add"
-                          ? "Новый файл"
-                          : file.operation === "delete"
-                            ? "Удалён"
-                            : "Изменён"
+                        reverted
+                          ? revertedFileLabel
+                          : file.operation === "add"
+                            ? "Новый файл"
+                            : file.operation === "delete"
+                              ? "Удалён"
+                              : "Изменён"
                       }
                     >
-                      {status}
+                      {reverted ? <Undo2 aria-hidden size={14} /> : status}
                     </b>
                   </button>
                 );

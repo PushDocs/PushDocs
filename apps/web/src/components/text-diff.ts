@@ -6,7 +6,9 @@ export const diffRevertLabels = {
   hunk: "Откатить фрагмент",
   selection: "Откатить выбранные строки",
   failure: "Не удалось откатить строки.",
+  unavailable: "Строки изменений недоступны. Обновите страницу.",
 } as const;
+const lineEndings = { LF: "\n", CRLF: "\r\n", none: "" } as const;
 
 export type DiffRevertHandler = (lineIds: number[], anchor?: HTMLElement | DOMRect) => void;
 
@@ -21,6 +23,12 @@ export interface DiffLine {
 export type DiffBlock =
   | { kind: "lines"; lines: DiffLine[] }
   | { kind: "fold"; id: number; lines: DiffLine[] };
+
+export interface RevertEdit {
+  start: number;
+  end: number;
+  text: string;
+}
 
 export function buildTextDiff(before: string, after: string) {
   if (
@@ -94,23 +102,61 @@ export function diffLineTargets(lines: DiffLine[]) {
 
 export function revertDiffLines(before: string, after: string, lineIds: number[]) {
   const diff = buildTextDiff(before, after);
+  if (!diff || !lineIds.length) throw new Error(diffRevertLabels.unavailable);
+  return prepareDiffRevert(diff.lines, lineIds).content;
+}
+
+// Build the rollback and its inverse together so synthesized separators belong
+// to the same undo range as the restored or removed lines.
+export function prepareDiffRevert(lines: DiffLine[], lineIds: number[]) {
   const selected = new Set(lineIds);
   if (
-    !diff ||
-    !selected.size ||
     selected.size !== lineIds.length ||
-    diff.lines.filter((line) => line.kind !== "context" && selected.has(line.id)).length !==
+    lines.filter((line) => line.kind !== "context" && selected.has(line.id)).length !==
       selected.size
   )
-    throw new Error("Строки изменений недоступны. Обновите страницу.");
-  return diffLinesInPairOrder(diff.lines)
-    .filter((line) =>
-      line.kind === "delete"
-        ? selected.has(line.id)
-        : line.kind === "context" || !selected.has(line.id),
-    )
-    .map((line) => line.text + (line.ending === "LF" ? "\n" : line.ending === "CRLF" ? "\r\n" : ""))
-    .join("");
+    throw new Error(diffRevertLabels.unavailable);
+  let ending: string = lineEndings.LF;
+  const ordered = pairDiffLines(lines).flatMap(({ left, right }) => {
+    ending = lineEndings[right?.ending ?? "none"] || lineEndings[left?.ending ?? "none"] || ending;
+    const pair = left === right ? [left] : [left, right];
+    return pair.flatMap((line) =>
+      line
+        ? [
+            {
+              line,
+              ending,
+              keep: line.kind === "delete" ? selected.has(line.id) : !selected.has(line.id),
+            },
+          ]
+        : [],
+    );
+  });
+  const last = ordered.filter((item) => item.keep).at(-1);
+  const edits: RevertEdit[] = [];
+  let edit: RevertEdit | undefined;
+  let content = "";
+  for (const item of ordered) {
+    const { line, keep } = item;
+    const value = line.text + lineEndings[line.ending];
+    const separator = keep && item !== last && line.ending === "none" ? item.ending : "";
+    if (line.kind !== "context" && selected.has(line.id)) {
+      edit ??= { start: content.length, end: content.length, text: "" };
+      if (line.kind === "add") edit.text += value;
+      else content += value + separator;
+      edit.end = content.length;
+    } else if (keep) {
+      if (edit) edits.push(edit);
+      edit = undefined;
+      content += value;
+      if (separator) {
+        edit = { start: content.length, end: content.length + separator.length, text: "" };
+        content += separator;
+      }
+    }
+  }
+  if (edit) edits.push(edit);
+  return { content, edits };
 }
 
 export function foldDiff(lines: DiffLine[], context = 3): DiffBlock[] {
@@ -159,12 +205,4 @@ export function pairDiffLines(lines: DiffLine[]) {
     }
   }
   return rows;
-}
-
-// Partial reverts must keep each replacement at the position of its displayed pair.
-export function diffLinesInPairOrder(lines: DiffLine[]) {
-  return pairDiffLines(lines).flatMap(({ left, right }) => {
-    if (left === right) return left ? [left] : [];
-    return [left, right].filter((line): line is DiffLine => line !== undefined);
-  });
 }

@@ -28,6 +28,63 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("updates the conflict action after refreshing the branch state", async () => {
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({ ...current, conflictReference: null, updateInProgress: false }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ ...current, conflictReference: "review", updateInProgress: true }),
+    );
+  vi.stubGlobal("fetch", fetch);
+  const { result } = renderHook(useBranchFreshness, { initialProps });
+  await act(async () => {});
+  expect(result.current.conflictReference).toBeNull();
+  await act(async () => {
+    await result.current.refresh();
+  });
+  expect(result.current.conflictReference).toBe("review");
+  expect(result.current.updateInProgress).toBe(true);
+});
+
+it.each(["revision", "disabled"])(
+  "ignores an old refresh after its scope becomes %s",
+  async (change) => {
+    const requests: Array<{ signal: AbortSignal; finish: (response: Response) => void }> = [];
+    const fetch = vi.fn(
+      (_url: string, options: { signal: AbortSignal }) =>
+        new Promise<Response>((finish) => {
+          requests.push({ signal: options.signal, finish });
+        }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const props = { ...initialProps, enabled: true };
+    const { result, rerender } = renderHook(useBranchFreshness, { initialProps: props });
+    const oldRefresh = result.current.refresh;
+    rerender(
+      change === "revision" ? { ...props, headSha: "new-head" } : { ...props, enabled: false },
+    );
+    expect(requests[0]?.signal.aborted).toBe(true);
+    await act(async () => {
+      await oldRefresh();
+    });
+    expect(fetch).toHaveBeenCalledTimes(change === "revision" ? 2 : 1);
+    if (change === "disabled") {
+      expect(result.current.filesCurrent).toBeNull();
+      return;
+    }
+    expect(requests[1]?.signal.aborted).toBe(false);
+    await act(async () =>
+      requests[1]?.finish(
+        Response.json({ ...current, remoteSha: "new-head", conflictReference: "review" }),
+      ),
+    );
+    expect(result.current.filesCurrent).toBe(true);
+    expect(result.current.conflictReference).toBe("review");
+  },
+);
+
 it.each(["installed", "new-head", null])(
   "checks head %j once on entry without polling",
   async (remoteSha) => {

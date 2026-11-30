@@ -25,13 +25,19 @@ export interface BranchCreationOperation {
 
 const branchCreationStorage = { prefix: "pushdocs:branch-creation:", version: 1 } as const;
 const branchCreationPollingLimits = { consecutiveErrors: 3 } as const;
+export const branchCreationRecoveryLabels = {
+  check: "Проверить ветку",
+  checking: "Проверяем ветку в Git…",
+  failure: "Не удалось проверить ветку в Git. Повторите проверку.",
+  another: "Создать другую ветку",
+} as const;
 const statusMessages: Record<BranchCreationStatusFailure, string> = {
   [BranchCreationStatusFailure.AuthenticationRequired]:
     "Сессия истекла. Войдите заново, чтобы проверить состояние операции.",
   [BranchCreationStatusFailure.AccessDenied]:
     "Нет доступа к проекту. Проверка операции остановлена. Уточните доступ у администратора.",
   [BranchCreationStatusFailure.NotFound]:
-    "Операция не найдена. Ветка могла быть создана. Проверьте список веток перед новым созданием.",
+    "Операция не найдена. Ветка могла быть создана. Проверьте ветку в Git перед продолжением.",
   [BranchCreationStatusFailure.Unavailable]:
     "Не удаётся проверить состояние операции. Она могла продолжиться на сервере. Повторите проверку.",
 };
@@ -143,7 +149,7 @@ export const branchCreationSessions = new BranchCreationSessionStore();
 export class BranchCreationCancelled extends Error {}
 
 export class BranchCreationReadError extends Error {
-  constructor(code: BranchCreationStatusFailure) {
+  constructor(readonly code: BranchCreationStatusFailure) {
     super(statusMessages[code]);
   }
 }

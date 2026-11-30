@@ -289,6 +289,76 @@ it("cancels a paused branch-only merge and releases its attention and reservatio
   expect(await repository.getBranchUpdateOperation(f.projectId, id)).toBeUndefined();
 });
 
+it("cancels a paused merge after its MR closes and makes the branch editable again", async () => {
+  const f = await reviewUpdateFixture();
+  const details = f.review.details;
+  if (!details) throw new Error("Missing review details");
+  const updatePolicy = resolvedBranchUpdatePolicy({
+    strategy: BranchUpdateStrategy.Merge,
+    targetSha: "head-1",
+  });
+  await database
+    .updateTable("change_requests")
+    .set({
+      details: JSON.stringify({
+        ...details,
+        branchUpdatePolicy: updatePolicy,
+        readiness: { state: "blocked", reason: "behind" },
+      }),
+    })
+    .where("id", "=", f.review.id)
+    .execute();
+  const id = await repository.queueReviewBranchUpdate({
+    ...f.input,
+    expectedStrategy: BranchUpdateStrategy.Merge,
+  });
+  await database
+    .updateTable("jobs")
+    .set({ status: "running", attempts: 1 })
+    .where("id", "=", id)
+    .execute();
+  await repository.pauseMergeUpdate(
+    id,
+    1,
+    {
+      branch: "docs/task",
+      sourceBranch: "main",
+      parentSha: "task-head",
+      sourceSha: "head-1",
+      files: [],
+      updatePolicy,
+      merge: { operationId: id, conflictId: "merge-token" },
+    },
+    "repository-key",
+  );
+  await database
+    .updateTable("change_requests")
+    .set({ state: "closed", head_sha: null, details: null })
+    .where("id", "=", f.review.id)
+    .execute();
+  const draft = {
+    projectId: f.projectId,
+    branch: "docs/task",
+    path: "docs/next.md",
+    content: "# Next",
+    userId: f.operatorId,
+  };
+  await expect(repository.createDraftDocument(draft)).rejects.toThrow("Ветка обновляется");
+  await expect(
+    repository.cancelRebaseUpdate(f.projectId, id, "stale-token", f.operatorId),
+  ).rejects.toThrow("ожидания");
+  await repository.cancelRebaseUpdate(f.projectId, id, "merge-token", f.operatorId);
+  await repository.cancelRebaseUpdate(f.projectId, id, "merge-token", f.operatorId);
+  expect(await repository.getActiveReviewBranchUpdate(f.projectId, "docs/task")).toBeUndefined();
+  await repository.createDraftDocument(draft);
+  expect(await repository.getWorkingFile(f.projectId, "docs/task", draft.path)).toMatchObject({
+    content: draft.content,
+  });
+  expect((await repository.getBranchState(f.projectId, "docs/task")).branch.head_commit_sha).toBe(
+    "task-head",
+  );
+});
+
 it("blocks branch-only updates for saved drafts and protected branches", async () => {
   const f = await branchOnlyUpdateFixture();
   await database
@@ -2844,6 +2914,78 @@ describe("reviews and checks", () => {
     const stored = (await repository.listChangeRequests(fixture.projectId, "open"))[0];
     expect(stored).toMatchObject({ external_id: "7", head_sha: null });
     expect(await repository.listChecks(stored?.id ?? "")).toEqual([]);
+  });
+
+  it("lists open project reviews with CI failures, including allowed failures, and clears resolved errors", async () => {
+    const fixture = await projectFixture();
+    const check = {
+      conclusion: "failure" as const,
+      durationMs: null,
+      id: "failed",
+      name: "checks",
+      required: true,
+      url: null,
+    };
+    const review = {
+      checks: [check],
+      externalId: "required",
+      headSha: "head-1",
+      sourceBranch: "docs/update",
+      state: "open" as const,
+      targetBranch: "main",
+      title: "Update",
+      url: "https://git.test/review/1",
+    };
+    const snapshot = [
+      review,
+      {
+        ...review,
+        externalId: "optional",
+        checks: [
+          { ...check, required: false },
+          { ...check, id: "another-failure", required: false },
+        ],
+      },
+      ...(["success", "running", "skipped", "neutral"] as const).map((conclusion) => ({
+        ...review,
+        externalId: conclusion,
+        checks: [{ ...check, conclusion }],
+      })),
+      { ...review, externalId: "empty", checks: [] },
+      { ...review, externalId: "closed", state: "closed" as const },
+      { ...review, externalId: "merged", state: "merged" as const },
+      { ...review, externalId: "no-head", headSha: null },
+    ];
+    await repository.replaceChangeRequests(fixture.projectId, snapshot);
+    const otherProject = await repository.createProject({
+      connectionId: fixture.connectionId,
+      defaultBranch: "main",
+      name: "Other Docs",
+      operatorUserId: fixture.operatorId,
+      repositoryFullName: "acme/other-docs",
+      repositoryProviderId: "43",
+      repositoryUrl: "https://gitlab.example.test/acme/other-docs.git",
+      rootPath: ".",
+      slug: "other-docs",
+    });
+    await repository.replaceChangeRequests(otherProject.id, [review]);
+
+    const reviews = await repository.listChangeRequests(fixture.projectId);
+    const expectedIds = reviews
+      .filter((row) => ["required", "optional"].includes(row.external_id))
+      .map((row) => row.id);
+    expect((await repository.listFailedCheckChangeRequestIds(fixture.projectId)).sort()).toEqual(
+      expectedIds.sort(),
+    );
+
+    await repository.replaceChangeRequests(
+      fixture.projectId,
+      snapshot.map((row) => ({
+        ...row,
+        checks: row.checks.map((item) => ({ ...item, conclusion: "success" as const })),
+      })),
+    );
+    expect(await repository.listFailedCheckChangeRequestIds(fixture.projectId)).toEqual([]);
   });
 
   it("replaces provider reviews and their checks", async () => {

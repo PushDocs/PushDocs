@@ -137,6 +137,7 @@ export function GitOperationFixture() {
                 remoteHeadSha="remote"
                 defaultBranch="stable"
                 canMerge={merge}
+                hasPendingChanges={new URLSearchParams(window.location.search).has("pending")}
                 disabled={false}
                 beforeStart={async () => true}
                 onComplete={async () => {}}

@@ -167,12 +167,14 @@ for (const fallback of [false, true])
     });
     test(`${fallback ? "fallback" : "Monaco"} ${split ? "split" : "unified"}: full rollback keeps gray blocks, permits partial undo and clears them on reload`, async ({
       page,
-    }) => {
+    }, info) => {
       if (fallback) await page.route("**/monaco/**", (route) => route.abort());
       const { state } = await setup(page);
       await page.goto(`${fixture.url}/?change-review&revert`);
       if (!fallback) await expect(page.getByTestId("monaco-diff")).toBeVisible();
       if (split) await page.getByRole("button", { name: "Две колонки" }).click();
+      const file = page.getByRole("option");
+      await expect(file).toHaveAccessibleName("content/intro.md M");
       await page.getByRole("button", { name: "Откатить изменения", exact: true }).click();
       await page.getByRole("button", { name: "Откатить файл", exact: true }).click();
       await expect.poll(() => state.content).toBe(before);
@@ -180,10 +182,18 @@ for (const fallback of [false, true])
         page.getByRole("region", { name: "Сравнение изменений", exact: true }),
       ).toBeVisible();
       await expect(page.locator(".change-undo-notice")).toHaveCount(0);
+      await expect(file).toHaveAttribute("data-reverted", "true");
+      await expect(file).toHaveAccessibleName(
+        "content/intro.md Изменения отменены. Можно вернуть правки.",
+      );
+      if (!fallback && !split)
+        await page.screenshot({ path: info.outputPath("fully-reverted-file.png"), fullPage: true });
       await undoGray(page, 1, fallback);
       await expect
         .poll(() => state.content)
         .toBe(before.replace("first old\nsecond old", "first new\nsecond new"));
+      await expect(file).toHaveAccessibleName("content/intro.md M");
+      await expect(file).not.toHaveAttribute("data-reverted", "true");
       await page.reload();
       await expect(
         page.getByRole("region", { name: "Сравнение изменений", exact: true }),

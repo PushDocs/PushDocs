@@ -13,6 +13,7 @@ import { Workbench, type WorkbenchState } from "./workbench";
 const mocks = vi.hoisted(() => ({
   backgroundSync: vi.fn(),
   branchStatus: vi.fn(),
+  branchFreshness: vi.fn(),
   push: vi.fn(),
   refresh: vi.fn(),
   start: vi.fn(),
@@ -143,6 +144,9 @@ beforeEach(() => {
   mocks.comments.mockReturnValue({ comments: [], unreadCount: 0, error: "", refresh: vi.fn() });
   mocks.start.mockResolvedValue("job");
   mocks.backgroundSync.mockResolvedValue(null);
+  mocks.branchFreshness
+    .mockReset()
+    .mockImplementation(async () => Response.json({ remoteSha: null }));
   mocks.status.mockResolvedValue({ status: "done" });
   mocks.branchStatus.mockImplementation(async (...args: unknown[]) => ({
     job: await mocks.status(...args),
@@ -202,6 +206,7 @@ beforeEach(() => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (_url, options) => {
+      if (String(_url).includes("/branch-freshness?")) return mocks.branchFreshness(_url, options);
       if (String(_url).includes("/media?"))
         return Response.json({
           assets: [{ path: "static/img/photo.jpg", usages: ["docs/a.mdx"] }],
@@ -272,6 +277,26 @@ function mount(options: { metadataTabEnabled?: boolean } = {}) {
     />,
   );
 }
+it("replaces conflict resolution with pending changes as soon as the document is edited", async () => {
+  mocks.freshness.mockReturnValue({
+    filesCurrent: true,
+    includesDefaultBranch: false,
+    conflictReference: "review",
+    refresh: vi.fn(),
+  });
+  mount();
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "Исправить конфликты" })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("Исходник документа"), {
+    target: { value: "# Edited before resolving" },
+  });
+  expect(screen.queryByRole("button", { name: "Исправить конфликты" })).toBeNull();
+  await click("Открыть правки");
+  expect(state.files[0]?.content).toBe("# Edited before resolving");
+  expect(mocks.push).toHaveBeenCalledWith("/projects/project/changes?branch=main");
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
 it("opens the requested source line and saves before returning to the same changes context", async () => {
   render(
     <Workbench
@@ -1079,7 +1104,6 @@ async function createWorkingBranch() {
 
 it.each([
   [BranchCreationStatusFailure.AccessDenied, "Нет доступа к проекту"],
-  [BranchCreationStatusFailure.NotFound, "Операция не найдена"],
   [BranchCreationStatusFailure.AuthenticationRequired, "Сессия истекла"],
 ])(
   "unblocks a permanent status failure without enqueuing a second branch: %s",
@@ -1105,6 +1129,160 @@ it.each([
     expect(mocks.push).toHaveBeenCalledWith("/projects/project/documents?branch=docs%2Fnew");
   },
 );
+
+it("checks Git before discarding a missing job and allows creating another branch after reopening", async () => {
+  state.ownerId = "actor";
+  const scope = { ownerId: "actor", projectId: "project", sourceBranch: "main" };
+  mocks.branchStatus.mockResolvedValue({ error: BranchCreationStatusFailure.NotFound });
+  mount();
+  await createWorkingBranch();
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", true);
+  expect(branchCreationSessions.read(scope)?.jobId).toBe("branch-job");
+  await click("Проверить ветку");
+  expect(mocks.branchFreshness).toHaveBeenCalledExactlyOnceWith(
+    "/api/projects/project/branch-freshness?branch=docs%2Fnew",
+    expect.objectContaining({ cache: "no-store", signal: expect.any(AbortSignal) }),
+  );
+  expect(branchCreationSessions.read(scope)).toBeUndefined();
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", false);
+  await click("Закрыть");
+  await click("Новая ветка");
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", false);
+  expect(mocks.branchStatus).toHaveBeenCalledOnce();
+  fireEvent.change(screen.getByLabelText("Имя ветки"), { target: { value: "docs/another" } });
+  mocks.branchStatus.mockResolvedValue({ job: { status: "done" } });
+  await click("Создать и перейти");
+  expect(
+    requests.filter((request) => request.action === "branch").map((request) => request.name),
+  ).toEqual(["docs/new", "docs/another"]);
+});
+
+it("recovers an existing Git branch through import even after closing and reopening the dialog", async () => {
+  state.ownerId = "actor";
+  mocks.branchFreshness.mockImplementation(async () =>
+    Response.json({ remoteSha: "created-head" }),
+  );
+  mocks.branchStatus.mockResolvedValue({ error: BranchCreationStatusFailure.NotFound });
+  mount();
+  await createWorkingBranch();
+  await click("Проверить ветку");
+  expect(screen.getByRole("button", { name: "Повторить загрузку" })).toBeTruthy();
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", true);
+  expect(mocks.start).not.toHaveBeenCalled();
+  await click("Закрыть");
+  await click("Новая ветка");
+  await click("Проверить ветку");
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("value", "docs/new");
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", true);
+  mocks.branchStatus.mockResolvedValue({ job: { status: "done" } });
+  await click("Повторить загрузку");
+  expect(mocks.start).toHaveBeenCalledExactlyOnceWith({ projectId: "project", branch: "docs/new" });
+  expect(requests.filter((request) => request.action === "branch")).toHaveLength(1);
+  expect(mocks.push).toHaveBeenCalledWith("/projects/project/documents?branch=docs%2Fnew");
+});
+
+it("leaves recovery of an existing Git branch and allows creating another without importing it", async () => {
+  state.ownerId = "actor";
+  mocks.branchFreshness.mockImplementation(async () =>
+    Response.json({ remoteSha: "created-head" }),
+  );
+  mocks.branchStatus.mockResolvedValue({ error: BranchCreationStatusFailure.NotFound });
+  mount();
+  await createWorkingBranch();
+  await click("Проверить ветку");
+  await click("Создать другую ветку");
+  expect(
+    branchCreationSessions.read({ ownerId: "actor", projectId: "project", sourceBranch: "main" }),
+  ).toBeUndefined();
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", false);
+  await click("Закрыть");
+  await click("Новая ветка");
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("value", "docs/");
+  fireEvent.change(screen.getByLabelText("Имя ветки"), { target: { value: "docs/another" } });
+  mocks.branchStatus.mockResolvedValue({ job: { status: "done" } });
+  await click("Создать и перейти");
+  expect(
+    requests.filter((request) => request.action === "branch").map((request) => request.name),
+  ).toEqual(["docs/new", "docs/another"]);
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
+it.each(["network", "http", "invalid"])(
+  "retains missing-job recovery when checking Git fails: %s",
+  async (failure) => {
+    state.ownerId = "actor";
+    mocks.branchStatus.mockResolvedValue({ error: BranchCreationStatusFailure.NotFound });
+    if (failure === "network") mocks.branchFreshness.mockRejectedValueOnce(new Error("offline"));
+    else
+      mocks.branchFreshness.mockResolvedValueOnce(
+        Response.json(failure === "http" ? { error: "Denied" } : {}, {
+          status: failure === "http" ? 403 : 200,
+        }),
+      );
+    mount();
+    await createWorkingBranch();
+    await click("Проверить ветку");
+    expect(within(screen.getByRole("dialog")).getByRole("alert").textContent).toContain(
+      "Не удалось проверить ветку в Git",
+    );
+    expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", true);
+    expect(
+      branchCreationSessions.read({ ownerId: "actor", projectId: "project", sourceBranch: "main" })
+        ?.jobId,
+    ).toBe("branch-job");
+    expect(requests.filter((request) => request.action === "branch")).toHaveLength(1);
+    await click("Проверить ветку");
+    expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", false);
+  },
+);
+
+it("checks the source for a missing source-sync job without importing the proposed new branch", async () => {
+  state.ownerId = "actor";
+  branchCreationSessions.remember(
+    { ownerId: "actor", projectId: "project", sourceBranch: "main" },
+    {
+      jobId: "source-sync",
+      name: "docs/new",
+      sourceBranch: "main",
+      kind: BranchCreationOperationKind.SourceSync,
+    },
+  );
+  mocks.branchStatus.mockResolvedValue({ error: BranchCreationStatusFailure.NotFound });
+  mocks.branchFreshness.mockImplementation(async () => Response.json({ remoteSha: "source-head" }));
+  mount();
+  await act(async () => {});
+  await click("Проверить ветку");
+  expect(mocks.branchFreshness).toHaveBeenCalledWith(
+    "/api/projects/project/branch-freshness?branch=main",
+    expect.anything(),
+  );
+  expect(screen.getByRole("button", { name: "Создать и перейти" })).toBeTruthy();
+  expect(screen.getByLabelText("Имя ветки")).toHaveProperty("disabled", false);
+  expect(mocks.start).not.toHaveBeenCalled();
+});
+
+it("ignores a late Git check after leaving and keeps the missing job recoverable", async () => {
+  state.ownerId = "actor";
+  mocks.branchStatus.mockResolvedValue({ error: BranchCreationStatusFailure.NotFound });
+  let finish: ((response: Response) => void) | undefined;
+  mocks.branchFreshness.mockImplementation(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const view = mount();
+  await createWorkingBranch();
+  fireEvent.click(screen.getByRole("button", { name: "Проверить ветку" }));
+  await act(async () => {});
+  view.unmount();
+  await act(async () => finish?.(Response.json({ remoteSha: null })));
+  expect(
+    branchCreationSessions.read({ ownerId: "actor", projectId: "project", sourceBranch: "main" })
+      ?.jobId,
+  ).toBe("branch-job");
+  expect(mocks.push).not.toHaveBeenCalled();
+});
 
 it("stops a persistent connection failure and restores the same job after closing the modal", async () => {
   state.ownerId = "actor";

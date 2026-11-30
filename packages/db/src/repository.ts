@@ -4182,6 +4182,20 @@ export class PushDocsRepository extends SecurityRepository {
       .execute();
   }
 
+  async listFailedCheckChangeRequestIds(projectId: string) {
+    const rows = await this.database
+      .selectFrom("change_requests")
+      .innerJoin("check_runs", "check_runs.change_request_id", "change_requests.id")
+      .select("change_requests.id")
+      .where("change_requests.project_id", "=", projectId)
+      .where("change_requests.state", "=", "open")
+      .where("change_requests.head_sha", "is not", null)
+      .where("check_runs.conclusion", "=", "failure")
+      .distinct()
+      .execute();
+    return rows.map(({ id }) => id);
+  }
+
   async listAttachments(projectId: string) {
     return this.database
       .selectFrom("attachments")

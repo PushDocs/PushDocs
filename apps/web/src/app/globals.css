@@ -4109,6 +4109,10 @@ textarea:where(:not(.monaco-editor *)):focus {
 .change-file-option[data-operation="delete"] b {
   color: var(--danger);
 }
+.change-file-option[data-reverted="true"],
+.change-file-option[data-reverted="true"] b {
+  color: var(--ink-muted);
+}
 .change-file-option:hover {
   background: var(--surface-strong);
 }

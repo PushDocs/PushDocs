@@ -59,6 +59,54 @@ for (const merge of [false, true]) {
   });
 }
 
+for (const { reference, pending } of [
+  { reference: "review", pending: false },
+  { reference: "branch-update:operation", pending: false },
+  { reference: "review", pending: true },
+]) {
+  test(`Documents opens ${pending ? "pending changes" : reference} instead of updating a conflicted branch`, async ({
+    page,
+  }, testInfo) => {
+    let starts = 0;
+    await page.route("**/api/projects/project/branch-freshness?*", (route) =>
+      route.fulfill({
+        json: {
+          remoteSha: "installed",
+          defaultBranch: "stable",
+          defaultHeadSha: "base",
+          includesDefaultBranch: false,
+          conflictReference: reference,
+          updateInProgress: reference.startsWith("branch-update:"),
+        },
+      }),
+    );
+    await page.route("**/fixture/git/start", (route) => {
+      starts++;
+      return route.fulfill({ json: { id: "unexpected-update" } });
+    });
+    await page.goto(`${fixture.url}/?git-operation&merge${pending ? "&pending" : ""}`);
+    const operations = page.locator(".wb-branch-operations");
+    await expect(operations.getByText("Обновить ветку…")).toHaveCount(0);
+    await expect(
+      operations.getByRole("button", { name: "Обновить файлы", exact: true }),
+    ).toHaveCount(0);
+    const action = operations.getByRole("button", {
+      name: pending ? "Открыть правки" : "Исправить конфликты",
+      exact: true,
+    });
+    await expect(action).toBeVisible();
+    await page.screenshot({
+      path: testInfo.outputPath("documents-conflict-action.png"),
+      fullPage: true,
+    });
+    await action.click();
+    await expect.poll(() => new URL(page.url()).pathname).toBe("/projects/project/changes");
+    expect(new URL(page.url()).searchParams.get("branch")).toBe("docs/task");
+    expect(new URL(page.url()).searchParams.get("resolve")).toBe(pending ? null : reference);
+    expect(starts).toBe(0);
+  });
+}
+
 test("uses an icon for unknown freshness, then shows status or only necessary actions", async ({
   page,
 }, testInfo) => {
@@ -190,6 +238,9 @@ for (const { reason, strategy } of [
   test(`places the ${strategy}/${reason} action beside the provider link`, async ({
     page,
   }, testInfo) => {
+    await page.addInitScript(() =>
+      sessionStorage.setItem("pushdocs:branch:project", `docs/${"long-branch-name-".repeat(6)}`),
+    );
     await page.goto(`${fixture.url}/?reviews&update=${reason}&strategy=${strategy}`);
     const notice = page.getByRole(reason === "conflict" ? "region" : "group", {
       name: "Состояние ветки",
@@ -229,6 +280,27 @@ for (const { reason, strategy } of [
     await page.screenshot({ path: testInfo.outputPath(`mr-${reason}.png`), fullPage: true });
   });
 }
+
+test("shows switching instead of conflict resolution until the MR branch is selected", async ({
+  page,
+}, testInfo) => {
+  await page.goto(`${fixture.url}/?reviews&update=conflict&strategy=merge`);
+  await expect(page.getByRole("link", { name: "Переключиться на ветку" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Исправить конфликты", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("navigation", { name: "Список MR" })).toContainText(
+    "Исправить конфликты",
+  );
+  await page.screenshot({
+    path: testInfo.outputPath("conflict-switch-priority.png"),
+    fullPage: true,
+  });
+  await page.evaluate(() => {
+    sessionStorage.setItem("pushdocs:branch:project", `docs/${"long-branch-name-".repeat(6)}`);
+    window.dispatchEvent(new Event("pushdocs:context"));
+  });
+  await expect(page.getByRole("link", { name: "Переключиться на ветку" })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Исправить конфликты", exact: true })).toBeVisible();
+});
 
 for (const reason of ["need_rebase", "conflict"]) {
   test(`shows current changes before the ${reason} action`, async ({ page }, testInfo) => {

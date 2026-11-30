@@ -1,10 +1,11 @@
-import { buildTextDiff, type DiffLine, diffLinesInPairOrder } from "@/components/text-diff";
+import {
+  buildTextDiff,
+  type DiffLine,
+  prepareDiffRevert,
+  type RevertEdit,
+} from "@/components/text-diff";
 
-export interface RevertEdit {
-  start: number;
-  end: number;
-  text: string;
-}
+export type { RevertEdit } from "@/components/text-diff";
 export interface RevertedBlock {
   id: string;
   index: number;
@@ -13,35 +14,10 @@ export interface RevertedBlock {
 }
 export const revertConflictMessage =
   "Фрагмент изменился. Не удалось вернуть изменения без потери более свежих правок.";
-const bytes = (line: DiffLine) =>
-  line.text + (line.ending === "LF" ? "\n" : line.ending === "CRLF" ? "\r\n" : "");
-
 // Inverse edits are measured in the result of the canonical rollback, including
 // empty ranges for removed additions. No second diff can relocate blank lines.
 export function revertEdits(lines: DiffLine[], selectedIds: number[]): RevertEdit[] {
-  const selected = new Set(selectedIds);
-  const edits: RevertEdit[] = [];
-  let offset = 0;
-  let edit: RevertEdit | undefined;
-  for (const line of diffLinesInPairOrder(lines)) {
-    const value = bytes(line);
-    if (line.kind !== "context" && selected.has(line.id)) {
-      edit ??= { start: offset, end: offset, text: "" };
-      if (line.kind === "add") edit.text += value;
-      else {
-        offset += value.length;
-        edit.end = offset;
-      }
-    } else if (line.kind !== "delete") {
-      if (edit) {
-        edits.push(edit);
-        edit = undefined;
-      }
-      offset += value.length;
-    }
-  }
-  if (edit) edits.push(edit);
-  return edits;
+  return prepareDiffRevert(lines, selectedIds).edits;
 }
 
 export function textEdits(from: string, to: string): RevertEdit[] {

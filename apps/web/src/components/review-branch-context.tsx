@@ -106,9 +106,10 @@ export function ReviewBranchSwitch({
   branch,
   defaultBranch,
   isFork,
-}: BranchProps & { isFork: boolean | undefined }) {
+  showCurrent = false,
+}: BranchProps & { isFork: boolean | undefined; showCurrent?: boolean }) {
   const current = useProjectBranch(projectId, defaultBranch);
-  if (isFork === false && current === branch) return null;
+  if (isFork === false && current === branch && !showCurrent) return null;
   return isFork === false ? (
     <Link
       className="pd-button pd-button--primary"

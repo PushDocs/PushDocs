@@ -49,9 +49,10 @@ test.beforeAll(async () => {
       contents: `
       import { createRoot } from "react-dom/client";
       import { useEffect, useState } from "react";
+      import { BranchUpdateStrategy } from "@pushdocs/contracts";
       import { BranchConflictNotice, BranchConflictResolver, DocumentBranchConflicts, ProjectConflictProgress, ReviewConflictFiles } from "./apps/web/src/components/branch-conflicts";
       import { ReviewBranchUpdate } from "./apps/web/src/components/review-branch-update";
-      import { PausedRebaseNotice } from "./apps/web/src/components/paused-rebase-notice";
+      import { PausedBranchUpdateNotice } from "./apps/web/src/components/paused-branch-update-notice";
       import { Check, FileText, GitBranch } from "lucide-react";
       import "./apps/web/src/app/globals.css";
       import "./apps/web/src/app/workbench.css";
@@ -61,8 +62,9 @@ test.beforeAll(async () => {
       const props = {projectId:"project",reviewId:withoutReview ? "branch-update:operation" : "review",branch:"docs/task",targetBranch:"main",defaultBranch:"main",ownerId:"user",canWrite:true,providerUrl:withoutReview ? undefined : "https://git.example/review",reviewLabel:"MR"};
       const isRebase=location.search.includes("rebase") || sessionStorage.getItem("fixture-rebase")==="true";
       const isPausedRebase=location.search.includes("paused-rebase");
+      const isPausedMerge=location.search.includes("paused-merge");
       const closedReview=location.search.includes("closed");
-      if(isPausedRebase && sessionStorage.getItem("rebase-step")===null) sessionStorage.setItem("rebase-step","1");
+      if((isPausedRebase || isPausedMerge) && sessionStorage.getItem("rebase-step")===null) sessionStorage.setItem("rebase-step","1");
       if(isRebase) sessionStorage.setItem("fixture-rebase","true");
       function App() {
         const [section,setSection] = useState(location.search.includes("resolve=") ? "resolver" : isRebase || withoutReview ? "changes" : location.search.includes("documents") ? "documents" : location.search.includes("review") ? "review" : "resolver");
@@ -78,10 +80,10 @@ test.beforeAll(async () => {
         },[]);
         const step=Number(sessionStorage.getItem("rebase-step")||0);
         if(withoutReview) return section === "resolver" ? <BranchConflictResolver {...props} /> : <div className="page"><h1>Изменения в ветке</h1>{step<3 ? <BranchConflictNotice {...props} currentBranch="docs/task" hasPendingChanges={false} /> : <p>Ветка обновлена</p>}</div>;
-        if(isPausedRebase) return <div className="page changes-page">
+        if(isPausedRebase || isPausedMerge) return <div className="page changes-page">
           <header className="page-header"><div><h1>Изменения в ветке</h1></div><div className="changes-header-actions"><span className="branch-placeholder"><GitBranch aria-hidden size={15} />docs/task</span></div></header>
           <ol className="branch-workflow" aria-label="Этапы работы с веткой"><li className="complete"><span><Check aria-hidden size={13}/></span>Правки</li><li className="complete"><span><Check aria-hidden size={13}/></span>Коммит в ветку</li><li className="active" aria-current="step"><span>3</span>MR</li></ol>
-          {step>0 ? <PausedRebaseNotice projectId="project" reviewId="review" branch="docs/task" operationId="rebase" conflictId="conflict-1" canResolve={!closedReview} canWrite /> : null}
+          {step>0 ? <PausedBranchUpdateNotice projectId="project" reviewId="review" branch="docs/task" operationId={isPausedRebase ? "rebase" : "merge"} conflictId={isPausedRebase ? "conflict-1" : "merge-token"} strategy={isPausedRebase ? BranchUpdateStrategy.Rebase : BranchUpdateStrategy.Merge} canResolve={!closedReview} canWrite /> : null}
           <section className="empty-state"><FileText aria-hidden/><h2>{step>0 ? "Нет локальных правок" : "Все изменения отправлены"}</h2><a className="pd-button pd-button--secondary" href="https://git.example/review" target="_blank" rel="noreferrer">Открыть MR</a><a className="pd-button pd-button--secondary" href="/projects/project/documents?branch=docs%2Ftask">Открыть документы</a></section>
         </div>;
         const updateNotice = isRebase && step<3 ? <ReviewBranchUpdate projectId="project" ownerId="user" canWrite provider="gitlab" waitingForResolution={step>0} review={{id:"review",head_sha:"12345678",source_branch:"docs/task",target_branch:"main",provider_url:props.providerUrl,details:{updateRequired:true,readiness:{state:"blocked",reason:step>0?"conflict":"need_rebase"},source:{isFork:false},branchUpdatePolicy:{...${JSON.stringify(snapshot.updatePolicy)},strategy:"rebase"}}}} /> : null;
@@ -199,6 +201,22 @@ for (const strategy of ["merge", "rebase"]) {
     });
   });
 }
+
+test("changes page cancels a paused merge after its MR closes", async ({ page }) => {
+  await page.goto(`${fixture.url}?paused-merge&closed`);
+  const notice = page.getByRole("region", { name: "Приостановленное обновление" });
+  await expect(notice.getByRole("button", { name: "Отменить обновление" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Исправить конфликты" })).toHaveCount(0);
+  await notice.getByRole("button", { name: "Отменить обновление" }).click();
+  await expect(notice.getByRole("button", { name: "Отменяем обновление…" })).toBeDisabled();
+  await expect(notice).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Все изменения отправлены" })).toBeVisible();
+  expect(await page.evaluate(() => Reflect.get(window, "cancelledRebase"))).toEqual([
+    "project",
+    "merge",
+    "merge-token",
+  ]);
+});
 
 test("changes page cancels a paused rebase after its MR closes", async ({ page }, testInfo) => {
   await page.goto(`${fixture.url}?paused-rebase&closed`);

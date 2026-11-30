@@ -6,6 +6,7 @@ import { attachmentSnippet, isMediaFile } from "@pushdocs/content/media";
 import { mediaAssetLocation } from "@pushdocs/content/media-paths";
 import {
   BranchCreationStage,
+  BranchCreationStatusFailure,
   MediaInsertionMode,
   type ProjectConfig,
   projectConfigPaths,
@@ -33,6 +34,7 @@ import {
   startBackgroundBranchSyncAction,
   startGitOperationAction,
 } from "@/app/actions";
+import { branchFreshnessHref } from "@/lib/branch-freshness";
 import { defaultFileSearchOptions } from "@/lib/file-search";
 import { type ChangesLocation, projectChangesHref } from "@/lib/project-paths";
 import { realtimeEvents } from "@/lib/realtime-events";
@@ -44,6 +46,7 @@ import {
   type BranchCreationOperation,
   BranchCreationOperationKind,
   BranchCreationReadError,
+  branchCreationRecoveryLabels,
   branchCreationSessions,
 } from "./branch-creation-session";
 import { BranchOperations } from "./branch-operations";
@@ -293,7 +296,7 @@ export function Workbench({
   const [branchError, setBranchError] = useState("");
   const [branchName, setBranchName] = useState(defaultBranchCreationName);
   const [branchOperation, setBranchOperation] = useState<BranchCreationOperation>();
-  const [branchStatusFailed, setBranchStatusFailed] = useState(false);
+  const [branchStatusFailure, setBranchStatusFailure] = useState<BranchCreationStatusFailure>();
   const [branchReady, setBranchReady] = useState(false);
   const branchObserver = useRef<BranchCreationObserver | null>(null);
   const branchScope = useMemo(
@@ -961,7 +964,7 @@ export function Workbench({
     setBusy(false);
     setBranchError("");
     setBranchImportName(null);
-    setBranchStatusFailed(false);
+    setBranchStatusFailure(undefined);
     setBranchReady(false);
     setBranchOperation(undefined);
     setBranchName(defaultBranchCreationName);
@@ -1194,7 +1197,7 @@ export function Workbench({
   ) {
     if (observer.signal.aborted || cause instanceof BranchCreationCancelled) return;
     if (cause instanceof BranchCreationJobFailed) operation = cause.operation ?? operation;
-    if (cause instanceof BranchCreationReadError) setBranchStatusFailed(true);
+    if (cause instanceof BranchCreationReadError) setBranchStatusFailure(cause.code);
     if (cause instanceof BranchCreationJobFailed && operation) {
       if (
         operation.kind !== BranchCreationOperationKind.SourceSync &&
@@ -1288,6 +1291,60 @@ export function Workbench({
     return refreshed.sha;
   }
 
+  async function recoverMissingBranch(
+    observer: BranchCreationObserver,
+    operation: BranchCreationOperation,
+  ) {
+    setBusy(true);
+    inFlight.current = true;
+    setNotice(branchCreationRecoveryLabels.checking);
+    try {
+      const sourceSync = operation.kind === BranchCreationOperationKind.SourceSync;
+      const name = sourceSync ? operation.sourceBranch : operation.name;
+      const response = await fetch(branchFreshnessHref(projectId, name), {
+        cache: "no-store",
+        signal: observer.signal,
+      });
+      const result = await response.json();
+      observer.check();
+      if (
+        !response.ok ||
+        (result?.remoteSha !== null && (typeof result?.remoteSha !== "string" || !result.remoteSha))
+      )
+        throw new Error(branchCreationRecoveryLabels.failure);
+      setBranchStatusFailure(undefined);
+      setBranchError("");
+      if (!sourceSync && result.remoteSha !== null) {
+        // Keep the lost job until import is queued so reopening cannot offer creation again.
+        setBranchImportName(operation.name);
+        setNotice(`Ветка ${operation.name} уже есть в Git. Можно повторить загрузку файлов.`);
+      } else {
+        branchCreationSessions.forget(branchScope, operation.jobId);
+        setBranchOperation(undefined);
+        setBranchImportName(null);
+        setBranchStage(null);
+        setBranchCounts(null);
+        setNotice(
+          sourceSync
+            ? result.remoteSha !== null
+              ? `Исходная ветка ${name} проверена. Можно повторить создание.`
+              : `Исходная ветка ${name} не найдена в Git. Выберите другую исходную ветку.`
+            : `Ветка ${name} не найдена в Git. Можно создать новую.`,
+        );
+      }
+    } catch {
+      if (!observer.signal.aborted) {
+        setNotice("");
+        setBranchError(branchCreationRecoveryLabels.failure);
+      }
+    } finally {
+      if (!observer.signal.aborted) {
+        inFlight.current = false;
+        setBusy(false);
+      }
+    }
+  }
+
   async function submitDialog(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
@@ -1302,8 +1359,12 @@ export function Workbench({
       const observer = branchObserver.current;
       if (!observer || inFlight.current) return;
       setBranchError("");
-      if ((branchOperation && !branchImportName && !branchReady) || branchStatusFailed) {
-        setBranchStatusFailed(false);
+      if (branchStatusFailure === BranchCreationStatusFailure.NotFound && branchOperation) {
+        await recoverMissingBranch(observer, branchOperation);
+        return;
+      }
+      if ((branchOperation && !branchImportName && !branchReady) || branchStatusFailure) {
+        setBranchStatusFailure(undefined);
         await restoreBranchCreation(observer, branchOperation);
         return;
       }
@@ -1461,6 +1522,11 @@ export function Workbench({
             headSha={state.sha}
             remoteHeadSha={state.remoteHeadSha}
             defaultBranch={defaultBranch}
+            hasPendingChanges={
+              dirty ||
+              state.files.some((file) => file.status !== "clean") ||
+              !!state.uploads?.length
+            }
             canMerge={
               state.role !== "reader" &&
               state.status === "open" &&
@@ -2493,7 +2559,7 @@ export function Workbench({
                 ) : null}
                 {dialog === "branch" && branchError ? (
                   <div className="wb-alert" role="alert">
-                    {branchImportName && !branchStatusFailed && !branchReady ? (
+                    {branchImportName && !branchStatusFailure && !branchReady ? (
                       <div className="wb-alert-copy">
                         <span>
                           Ветка {branchImportName} уже создана. Не удалось загрузить файлы.
@@ -2553,6 +2619,29 @@ export function Workbench({
                     </small>
                   </div>
                 ) : null}
+                {dialog === "branch" &&
+                branchImportName &&
+                !branchStatusFailure &&
+                !branchReady &&
+                !busy ? (
+                  <button
+                    className="pd-button pd-button--secondary"
+                    type="button"
+                    onClick={() => {
+                      if (branchOperation)
+                        branchCreationSessions.forget(branchScope, branchOperation.jobId);
+                      setBranchOperation(undefined);
+                      setBranchImportName(null);
+                      setBranchName(defaultBranchCreationName);
+                      setBranchError("");
+                      setBranchStage(null);
+                      setBranchCounts(null);
+                      setNotice(`Ветка ${branchImportName} остаётся в Git. Можно создать другую.`);
+                    }}
+                  >
+                    {branchCreationRecoveryLabels.another}
+                  </button>
+                ) : null}
                 <button
                   className={dialog === "delete" ? "wb-danger-button" : "wb-primary"}
                   type="submit"
@@ -2564,9 +2653,11 @@ export function Workbench({
                 >
                   {busy
                     ? dialog === "branch"
-                      ? branchImportName
-                        ? "Загружаем файлы…"
-                        : "Создаём ветку…"
+                      ? branchStatusFailure === BranchCreationStatusFailure.NotFound
+                        ? branchCreationRecoveryLabels.checking
+                        : branchImportName
+                          ? "Загружаем файлы…"
+                          : "Создаём ветку…"
                       : "Выполняем…"
                     : dialog === "delete"
                       ? "Подтвердить удаление"
@@ -2579,11 +2670,13 @@ export function Workbench({
                             : dialog === "branch"
                               ? branchReady
                                 ? "Перейти в ветку"
-                                : branchStatusFailed || (branchOperation && !branchImportName)
-                                  ? "Проверить статус"
-                                  : branchImportName
-                                    ? "Повторить загрузку"
-                                    : "Создать и перейти"
+                                : branchStatusFailure === BranchCreationStatusFailure.NotFound
+                                  ? branchCreationRecoveryLabels.check
+                                  : branchStatusFailure || (branchOperation && !branchImportName)
+                                    ? "Проверить статус"
+                                    : branchImportName
+                                      ? "Повторить загрузку"
+                                      : "Создать и перейти"
                               : "Применить"}
                 </button>
               </form>

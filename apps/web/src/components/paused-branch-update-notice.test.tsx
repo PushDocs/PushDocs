@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { BranchUpdateStrategy } from "@pushdocs/contracts";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -15,21 +16,22 @@ vi.mock("@/app/actions", () => ({
 vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh: mocks.refresh }) }));
 
 import { conflictInspectionStore } from "./conflict-inspection";
-import { PausedRebaseNotice } from "./paused-rebase-notice";
+import { PausedBranchUpdateNotice } from "./paused-branch-update-notice";
 
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
 });
 
-function mount(overrides: Partial<Parameters<typeof PausedRebaseNotice>[0]> = {}) {
+function mount(overrides: Partial<Parameters<typeof PausedBranchUpdateNotice>[0]> = {}) {
   return render(
-    <PausedRebaseNotice
+    <PausedBranchUpdateNotice
       projectId="project"
       reviewId="closed-review"
       branch="docs/task"
       operationId="rebase"
       conflictId="current-conflict"
+      strategy={BranchUpdateStrategy.Rebase}
       canResolve={false}
       canWrite
       {...overrides}
@@ -62,6 +64,15 @@ it("keeps the existing resolution link for an open MR", () => {
   expect(screen.getByRole("button", { name: "Отменить rebase" })).toBeTruthy();
 });
 
+it("cancels a paused merge for a closed MR directly by operation ID", async () => {
+  mount({ strategy: BranchUpdateStrategy.Merge, operationId: "merge" });
+  expect(screen.queryByRole("link", { name: "Исправить конфликты" })).toBeNull();
+  expect(screen.getByText(/PR \/ MR закрыт или недоступен/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Отменить обновление" }));
+  await waitFor(() => expect(mocks.refresh).toHaveBeenCalledOnce());
+  expect(mocks.cancel).toHaveBeenCalledExactlyOnceWith("project", "merge", "current-conflict");
+});
+
 it("shows a stale conflict error and allows retry without discarding local work", async () => {
   mocks.cancel.mockRejectedValueOnce(new Error("Конфликтный коммит изменился."));
   localStorage.setItem("unrelated-draft", "Local work");
@@ -78,9 +89,12 @@ it("shows a stale conflict error and allows retry without discarding local work"
   localStorage.clear();
 });
 
-it("does not offer cancellation or resolution to a reader", () => {
-  mount({ canWrite: false, canResolve: true });
-  expect(screen.getByRole("button", { name: "Отменить rebase" })).toHaveProperty("disabled", true);
-  expect(screen.queryByRole("link")).toBeNull();
-  expect(mocks.cancel).not.toHaveBeenCalled();
-});
+it.each([BranchUpdateStrategy.Merge, BranchUpdateStrategy.Rebase])(
+  "does not offer %s cancellation or resolution to a reader",
+  (strategy) => {
+    mount({ strategy, canWrite: false, canResolve: true });
+    expect(screen.getByRole("button")).toHaveProperty("disabled", true);
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(mocks.cancel).not.toHaveBeenCalled();
+  },
+);

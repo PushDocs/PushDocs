@@ -273,4 +273,3 @@
         restoreSelection(event.detail && event.detail.globals && event.detail.globals.widgetState);
       });
     })();
-  
